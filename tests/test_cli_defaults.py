@@ -6,6 +6,9 @@ from speech_to_speech.arguments_classes.facebookmms_tts_arguments import Faceboo
 from speech_to_speech.arguments_classes.faster_whisper_stt_arguments import FasterWhisperSTTHandlerArguments
 from speech_to_speech.arguments_classes.kokoro_tts_arguments import KokoroTTSHandlerArguments
 from speech_to_speech.arguments_classes.language_model_arguments import LanguageModelHandlerArguments
+from speech_to_speech.arguments_classes.mistral_language_model_arguments import (
+    MistralLanguageModelHandlerArguments,
+)
 from speech_to_speech.arguments_classes.mlx_audio_whisper_arguments import MLXAudioWhisperSTTHandlerArguments
 from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
 from speech_to_speech.arguments_classes.paraformer_stt_arguments import ParaformerSTTHandlerArguments
@@ -69,6 +72,7 @@ EXPECTED_FIELD_TYPES = {
     "parakeet_tdt_stt_handler_kwargs": ParakeetTDTSTTHandlerArguments,
     "language_model_handler_kwargs": LanguageModelHandlerArguments,
     "responses_api_language_model_handler_kwargs": ResponsesApiLanguageModelHandlerArguments,
+    "mistral_language_model_handler_kwargs": MistralLanguageModelHandlerArguments,
     "chat_tts_handler_kwargs": ChatTTSHandlerArguments,
     "facebook_mms_tts_handler_kwargs": FacebookMMSTTSHandlerArguments,
     "pocket_tts_handler_kwargs": PocketTTSHandlerArguments,
@@ -114,6 +118,24 @@ def test_parse_arguments_accepts_qwen3_tts_backend_override():
         sys.argv = original_argv
 
     assert args.qwen3_tts_handler_kwargs.qwen3_tts_backend == "torch"
+
+
+def test_parse_arguments_mistral_backend_registers_mistral_lm_arguments():
+    original_argv = sys.argv[:]
+    try:
+        sys.argv = ["speech-to-speech", "--llm_backend", "mistral"]
+        args = parse_arguments()
+    finally:
+        sys.argv = original_argv
+
+    assert args.module_kwargs.llm_backend == "mistral"
+    assert args.mistral_language_model_handler_kwargs.model_name == "mistral-small-latest"
+    assert args.mistral_language_model_handler_kwargs.mistral_base_url == "https://api.mistral.ai/v1"
+    assert args.mistral_language_model_handler_kwargs.mistral_reasoning_effort == "none"
+    # Batching one sentence at a time is what gets the first audio out early.
+    assert args.mistral_language_model_handler_kwargs.stream_batch_sentences == 1
+    # The unused OpenAI-compatible slot still gets a default instance.
+    assert args.responses_api_language_model_handler_kwargs.model_name == "gpt-5.4-mini"
 
 
 def test_parse_arguments_transformers_backend():

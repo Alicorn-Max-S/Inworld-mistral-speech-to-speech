@@ -25,10 +25,19 @@ from starlette.responses import StreamingResponse
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPSTREAM_BASE_URL = "https://api.openai.com/v1"
+# Backend -> the path it serves. Mistral speaks the Chat Completions protocol, so
+# it shares that path; iterate with _proxy_paths() rather than .values() to avoid
+# mounting the shared path twice.
 _PATHS = {
     "chat-completions": "/v1/chat/completions",
+    "mistral": "/v1/chat/completions",
     "responses-api": "/v1/responses",
 }
+
+
+def _proxy_paths() -> list[str]:
+    """The distinct paths the proxy mounts, in declaration order."""
+    return list(dict.fromkeys(_PATHS.values()))
 
 
 class LLMProxyConfig(BaseModel):
@@ -153,19 +162,19 @@ def mount_llm_proxy(app: FastAPI, config: LLMProxyConfig | None) -> LLMProxyUsag
     elif config.llm_backend not in _PATHS:
         reason = (
             f"The LLM proxy requires a remote LLM backend; this server runs '{config.llm_backend}'. "
-            "It works with --llm_backend chat-completions or --llm_backend responses-api."
+            "It works with --llm_backend chat-completions, --llm_backend responses-api, or --llm_backend mistral."
         )
     else:
         reason = None
 
     if reason is not None:
-        for path in _PATHS.values():
+        for path in _proxy_paths():
             _mount_unavailable(app, path, reason)
         return usage
 
     assert config.llm_backend is not None
     serving_path = _PATHS[config.llm_backend]
-    for path in _PATHS.values():
+    for path in _proxy_paths():
         if path == serving_path:
             _mount_passthrough(app, path, config, usage)
         else:

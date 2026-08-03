@@ -290,6 +290,18 @@ class TestUnavailableContract:
         assert r.status_code == 501
         assert "/v1/chat/completions" in r.json()["error"]["message"]
 
+    def test_mistral_backend_serves_the_chat_completions_path(self, upstream):
+        """Mistral speaks the Chat Completions protocol, so it shares that path."""
+        app = _make_app(_proxy_config(upstream, llm_backend="mistral"))
+        r = self._post(app, "/v1/chat/completions")
+        assert r.status_code == 200
+
+    def test_responses_path_is_501_under_the_mistral_backend(self, upstream):
+        app = _make_app(_proxy_config(upstream, llm_backend="mistral"))
+        r = self._post(app, "/v1/responses")
+        assert r.status_code == 501
+        assert "/v1/chat/completions" in r.json()["error"]["message"]
+
 
 SSE_FRAMES = [
     b'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hel"}}]}\n\n',

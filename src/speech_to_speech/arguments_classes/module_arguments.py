@@ -28,11 +28,12 @@ class ModuleArguments:
             "help": "The STT to use. Either 'whisper', 'whisper-mlx', 'mlx-audio-whisper', 'faster-whisper', 'parakeet-tdt', or 'paraformer'. Default is 'parakeet-tdt'."
         },
     )
-    llm_backend: Optional[Literal["transformers", "mlx-lm", "responses-api", "chat-completions"]] = field(
+    llm_backend: Optional[Literal["transformers", "mlx-lm", "responses-api", "chat-completions", "mistral"]] = field(
         default="responses-api",
         metadata={
-            "help": "The LLM backend to use. Either 'transformers', 'mlx-lm', 'responses-api', or "
-            "'chat-completions' (OpenAI-compatible /v1/chat/completions). Default is 'responses-api'."
+            "help": "The LLM backend to use. Either 'transformers', 'mlx-lm', 'responses-api', "
+            "'chat-completions' (OpenAI-compatible /v1/chat/completions), or 'mistral' (the Mistral API). "
+            "Default is 'responses-api'."
         },
     )
     tts: Optional[Literal["chatTTS", "facebookMMS", "pocket", "kokoro", "qwen3"]] = field(

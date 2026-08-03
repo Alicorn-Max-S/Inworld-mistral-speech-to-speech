@@ -31,6 +31,9 @@ from speech_to_speech.arguments_classes.faster_whisper_stt_arguments import (
 )
 from speech_to_speech.arguments_classes.kokoro_tts_arguments import KokoroTTSHandlerArguments
 from speech_to_speech.arguments_classes.language_model_arguments import LanguageModelHandlerArguments
+from speech_to_speech.arguments_classes.mistral_language_model_arguments import (
+    MistralLanguageModelHandlerArguments,
+)
 from speech_to_speech.arguments_classes.mlx_audio_whisper_arguments import (
     MLXAudioWhisperSTTHandlerArguments,
 )
@@ -102,6 +105,7 @@ class ParsedArguments:
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments
     language_model_handler_kwargs: LanguageModelHandlerArguments
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments
     chat_tts_handler_kwargs: ChatTTSHandlerArguments
     facebook_mms_tts_handler_kwargs: FacebookMMSTTSHandlerArguments
     pocket_tts_handler_kwargs: PocketTTSHandlerArguments
@@ -126,24 +130,46 @@ def rename_args(args: Any, prefix: str) -> None:
     args.__dict__["gen_kwargs"] = gen_kwargs
 
 
-def build_llm_proxy_config(
+RemoteLanguageModelArguments = ResponsesApiLanguageModelHandlerArguments | MistralLanguageModelHandlerArguments
+
+REMOTE_LLM_BACKENDS = ("responses-api", "chat-completions", "mistral")
+
+
+def remote_lm_kwargs(
     module_kwargs: ModuleArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
+) -> RemoteLanguageModelArguments:
+    """Return the argument class the selected remote LLM backend actually reads.
+
+    Only one remote LM argument class is registered per run (see parse_arguments),
+    so callers needing the live connection settings — the LLM proxy, the chat
+    sizing — have to ask for the one matching the backend rather than assuming
+    a single slot holds them.
+    """
+    if module_kwargs.llm_backend == "mistral":
+        return mistral_language_model_handler_kwargs
+    return responses_api_language_model_handler_kwargs
+
+
+def build_llm_proxy_config(
+    module_kwargs: ModuleArguments,
+    remote_language_model_handler_kwargs: RemoteLanguageModelArguments,
 ) -> Any:
     """Proxy upstream settings, read from the same fields the pipeline LM uses.
 
-    Both remote backends read their connection settings from the responses-api
-    argument class (see get_llm_handler), so the proxy reuses the upstream URL,
-    key, and model the pipeline LM runs with. Must be called after
-    prepare_all_args(): rename_args() has popped the raw ``responses_api_*``
-    fields into their handler names (``base_url``, ``api_key``), and reading
+    Every remote backend exposes its connection settings under the same renamed
+    fields (see get_llm_handler), so the proxy reuses the upstream URL, key, and
+    model the pipeline LM runs with. Must be called after
+    prepare_all_args(): rename_args() has popped the raw ``responses_api_*`` /
+    ``mistral_*`` fields into their handler names (``base_url``, ``api_key``), and reading
     the raw names after that silently returns the dataclass class defaults
     (None) — which pointed the proxy at the OpenAI default upstream with no
     key, whatever the flags said. Indexing vars() keeps that failure loud.
     """
     from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig
 
-    lm_vars = vars(responses_api_language_model_handler_kwargs)
+    lm_vars = vars(remote_language_model_handler_kwargs)
     return LLMProxyConfig(
         enabled=module_kwargs.enable_llm_proxy,
         llm_backend=module_kwargs.llm_backend,
@@ -162,6 +188,7 @@ def parse_arguments() -> ParsedArguments:
     _backend_lm_class = {
         "responses-api": ResponsesApiLanguageModelHandlerArguments,
         "chat-completions": ChatCompletionsLanguageModelHandlerArguments,
+        "mistral": MistralLanguageModelHandlerArguments,
     }
     _is_json = len(sys.argv) == 2 and sys.argv[1].endswith(".json")
     if _is_json:
@@ -222,6 +249,9 @@ def parse_arguments() -> ParsedArguments:
         responses_api_language_model_handler_kwargs=by_type.get(
             ChatCompletionsLanguageModelHandlerArguments,
             by_type.get(ResponsesApiLanguageModelHandlerArguments, ResponsesApiLanguageModelHandlerArguments()),
+        ),
+        mistral_language_model_handler_kwargs=by_type.get(
+            MistralLanguageModelHandlerArguments, MistralLanguageModelHandlerArguments()
         ),
         chat_tts_handler_kwargs=by_type[ChatTTSHandlerArguments],
         facebook_mms_tts_handler_kwargs=by_type[FacebookMMSTTSHandlerArguments],
@@ -323,6 +353,7 @@ def prepare_all_args(
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
     chat_tts_handler_kwargs: ChatTTSHandlerArguments,
     facebook_mms_tts_handler_kwargs: FacebookMMSTTSHandlerArguments,
     pocket_tts_handler_kwargs: PocketTTSHandlerArguments,
@@ -338,6 +369,7 @@ def prepare_all_args(
         parakeet_tdt_stt_handler_kwargs,
         language_model_handler_kwargs,
         responses_api_language_model_handler_kwargs,
+        mistral_language_model_handler_kwargs,
         chat_tts_handler_kwargs,
         facebook_mms_tts_handler_kwargs,
         pocket_tts_handler_kwargs,
@@ -352,6 +384,7 @@ def prepare_all_args(
     rename_args(parakeet_tdt_stt_handler_kwargs, "parakeet_tdt")
     rename_args(language_model_handler_kwargs, "llm")
     rename_args(responses_api_language_model_handler_kwargs, "responses_api")
+    rename_args(mistral_language_model_handler_kwargs, "mistral")
     rename_args(chat_tts_handler_kwargs, "chat_tts")
     rename_args(facebook_mms_tts_handler_kwargs, "facebook_mms")
     rename_args(pocket_tts_handler_kwargs, "pocket_tts")
@@ -398,6 +431,7 @@ def _build_pipeline_handlers(
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
     chat_tts_handler_kwargs: ChatTTSHandlerArguments,
     facebook_mms_tts_handler_kwargs: FacebookMMSTTSHandlerArguments,
     pocket_tts_handler_kwargs: PocketTTSHandlerArguments,
@@ -448,6 +482,7 @@ def _build_pipeline_handlers(
         lm_response_queue,
         language_model_handler_kwargs,
         responses_api_language_model_handler_kwargs,
+        mistral_language_model_handler_kwargs,
     )
 
     lm_processor = LMOutputProcessor(
@@ -486,6 +521,7 @@ def _build_realtime_pipeline_unit(
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
     chat_tts_handler_kwargs: ChatTTSHandlerArguments,
     facebook_mms_tts_handler_kwargs: FacebookMMSTTSHandlerArguments,
     pocket_tts_handler_kwargs: PocketTTSHandlerArguments,
@@ -509,6 +545,7 @@ def _build_realtime_pipeline_unit(
     parakeet_kw = deepcopy(parakeet_tdt_stt_handler_kwargs)
     lm_kw = deepcopy(language_model_handler_kwargs)
     responses_api_kw = deepcopy(responses_api_language_model_handler_kwargs)
+    mistral_kw = deepcopy(mistral_language_model_handler_kwargs)
     chat_tts_kw = deepcopy(chat_tts_handler_kwargs)
     facebook_mms_kw = deepcopy(facebook_mms_tts_handler_kwargs)
     pocket_tts_kw = deepcopy(pocket_tts_handler_kwargs)
@@ -533,6 +570,7 @@ def _build_realtime_pipeline_unit(
     for kw in (
         lm_kw,
         responses_api_kw,
+        mistral_kw,
         kokoro_tts_kw,
         qwen3_tts_kw,
         pocket_tts_kw,
@@ -542,8 +580,8 @@ def _build_realtime_pipeline_unit(
         vars(kw)["cancel_scope"] = cancel_scope
         vars(kw)["speculative_turns"] = speculative_turns
 
-    if module_kwargs.llm_backend in ("responses-api", "chat-completions"):
-        chat_size = vars(responses_api_kw).get("chat_size", 10)
+    if module_kwargs.llm_backend in REMOTE_LLM_BACKENDS:
+        chat_size = vars(remote_lm_kwargs(module_kwargs, responses_api_kw, mistral_kw)).get("chat_size", 10)
     else:
         chat_size = vars(lm_kw).get("chat_size", 10)
 
@@ -582,6 +620,7 @@ def _build_realtime_pipeline_unit(
         parakeet_tdt_stt_handler_kwargs=parakeet_kw,
         language_model_handler_kwargs=lm_kw,
         responses_api_language_model_handler_kwargs=responses_api_kw,
+        mistral_language_model_handler_kwargs=mistral_kw,
         chat_tts_handler_kwargs=chat_tts_kw,
         facebook_mms_tts_handler_kwargs=facebook_mms_kw,
         pocket_tts_handler_kwargs=pocket_tts_kw,
@@ -619,6 +658,7 @@ def build_pipeline(
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
     chat_tts_handler_kwargs: ChatTTSHandlerArguments,
     facebook_mms_tts_handler_kwargs: FacebookMMSTTSHandlerArguments,
     pocket_tts_handler_kwargs: PocketTTSHandlerArguments,
@@ -681,6 +721,7 @@ def build_pipeline(
                 parakeet_tdt_stt_handler_kwargs=parakeet_tdt_stt_handler_kwargs,
                 language_model_handler_kwargs=language_model_handler_kwargs,
                 responses_api_language_model_handler_kwargs=responses_api_language_model_handler_kwargs,
+                mistral_language_model_handler_kwargs=mistral_language_model_handler_kwargs,
                 chat_tts_handler_kwargs=chat_tts_handler_kwargs,
                 facebook_mms_tts_handler_kwargs=facebook_mms_tts_handler_kwargs,
                 pocket_tts_handler_kwargs=pocket_tts_handler_kwargs,
@@ -690,7 +731,14 @@ def build_pipeline(
             for i in range(pool_size)
         ]
 
-        llm_proxy_config = build_llm_proxy_config(module_kwargs, responses_api_language_model_handler_kwargs)
+        llm_proxy_config = build_llm_proxy_config(
+            module_kwargs,
+            remote_lm_kwargs(
+                module_kwargs,
+                responses_api_language_model_handler_kwargs,
+                mistral_language_model_handler_kwargs,
+            ),
+        )
 
         realtime_server = RealtimeServer(
             stop_event=stop_event,
@@ -731,8 +779,14 @@ def build_pipeline(
         vad_handler_kwargs.enable_realtime_transcription = True
         vad_handler_kwargs.realtime_processing_pause = module_kwargs.live_transcription_update_interval
 
-    if module_kwargs.llm_backend in ("responses-api", "chat-completions"):
-        _lm_vars = vars(responses_api_language_model_handler_kwargs)
+    if module_kwargs.llm_backend in REMOTE_LLM_BACKENDS:
+        _lm_vars = vars(
+            remote_lm_kwargs(
+                module_kwargs,
+                responses_api_language_model_handler_kwargs,
+                mistral_language_model_handler_kwargs,
+            )
+        )
     else:
         _lm_vars = vars(language_model_handler_kwargs)
     transcription_notifier_setup: dict[str, Any] = {
@@ -768,6 +822,7 @@ def build_pipeline(
         parakeet_tdt_stt_handler_kwargs=parakeet_tdt_stt_handler_kwargs,
         language_model_handler_kwargs=language_model_handler_kwargs,
         responses_api_language_model_handler_kwargs=responses_api_language_model_handler_kwargs,
+        mistral_language_model_handler_kwargs=mistral_language_model_handler_kwargs,
         chat_tts_handler_kwargs=chat_tts_handler_kwargs,
         facebook_mms_tts_handler_kwargs=facebook_mms_tts_handler_kwargs,
         pocket_tts_handler_kwargs=pocket_tts_handler_kwargs,
@@ -885,6 +940,7 @@ def get_llm_handler(
     lm_response_queue: Queue[LMOutItem],
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
+    mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
 ) -> BaseHandler[LLMIn, LLMOut]:
     if module_kwargs.llm_backend == "responses-api":
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
@@ -906,6 +962,16 @@ def get_llm_handler(
             queue_in=text_prompt_queue,
             queue_out=lm_response_queue,
             setup_kwargs=vars(responses_api_language_model_handler_kwargs),
+        )
+
+    if module_kwargs.llm_backend == "mistral":
+        from speech_to_speech.LLM.mistral_language_model import MistralApiModelHandler
+
+        return MistralApiModelHandler(
+            stop_event,
+            queue_in=text_prompt_queue,
+            queue_out=lm_response_queue,
+            setup_kwargs=vars(mistral_language_model_handler_kwargs),
         )
 
     if module_kwargs.llm_backend in ("transformers", "mlx-lm"):
@@ -932,7 +998,7 @@ def get_llm_handler(
             setup_kwargs=lm_kwargs,
         )
 
-    raise ValueError("The LLM should be either transformers, mlx-lm, responses-api or chat-completions")
+    raise ValueError("The LLM should be either transformers, mlx-lm, responses-api, chat-completions or mistral")
 
 
 def get_tts_handler(
@@ -1029,6 +1095,7 @@ def main() -> None:
         args.parakeet_tdt_stt_handler_kwargs,
         args.language_model_handler_kwargs,
         args.responses_api_language_model_handler_kwargs,
+        args.mistral_language_model_handler_kwargs,
         args.chat_tts_handler_kwargs,
         args.facebook_mms_tts_handler_kwargs,
         args.pocket_tts_handler_kwargs,
@@ -1073,6 +1140,7 @@ def main() -> None:
         args.parakeet_tdt_stt_handler_kwargs,
         args.language_model_handler_kwargs,
         args.responses_api_language_model_handler_kwargs,
+        args.mistral_language_model_handler_kwargs,
         args.chat_tts_handler_kwargs,
         args.facebook_mms_tts_handler_kwargs,
         args.pocket_tts_handler_kwargs,
