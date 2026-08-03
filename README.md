@@ -169,6 +169,7 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 | TTS | [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) | CPU / CUDA | `pocket` |
 | TTS | [ChatTTS](https://github.com/2noise/ChatTTS) | CUDA / CPU | `chattts` |
 | TTS | [MMS TTS](https://huggingface.co/docs/transformers/model_doc/mms) | CUDA / CPU | `facebook-mms` |
+| TTS | [Inworld TTS](https://inworld.ai/tts-api) | hosted (streaming WebSocket / HTTP) | built-in |
 
 Select implementations with `--stt`, `--llm_backend`, and `--tts`. Run `speech-to-speech -h` for exact values and backend-specific flags.
 
@@ -193,6 +194,42 @@ speech-to-speech \
 ```
 
 `--mistral_reasoning_effort` accepts `none` (default), `low`, `medium`, or `high`. `none` omits the parameter entirely, which is what a voice agent wants and what every model accepts; the other values are sent as the `reasoning_effort` request parameter and are rejected by models without an adjustable reasoning level.
+
+## Inworld TTS
+
+`--tts inworld` streams speech from the [Inworld TTS API](https://inworld.ai/tts-api) instead of running a local model. Audio chunks are forwarded downstream as they decode — a whole utterance is never buffered — and an interruption abandons the in-flight request immediately, so no orphaned audio plays after a barge-in.
+
+The API key comes from `--inworld_tts_api_key` or the `INWORLD_API_KEY` environment variable. Inworld issues the key already base64-encoded, so it is sent verbatim as `Authorization: Basic <key>`; do not re-encode it.
+
+```bash
+export INWORLD_API_KEY=...
+
+speech-to-speech \
+    --mode realtime \
+    --stt parakeet-tdt \
+    --llm_backend mistral \
+    --tts inworld \
+    --inworld_tts_model_id inworld-tts-1.5-mini \
+    --inworld_tts_voice_id Ashley
+```
+
+| `--inworld_tts_model_id` | Size | Vendor P90 latency | Languages |
+| --- | --- | --- | --- |
+| `inworld-tts-1.5-mini` (default) | 1B | sub-130 ms | 15 |
+| `inworld-tts-1.5-max` | 8B | sub-250 ms | 15 |
+| `inworld-tts-2` | research preview | sub-250 ms | 15 GA + 90+ experimental |
+
+Latency figures are the vendor's published full-stack P90 and are useful only as a relative ordering; your own numbers will include local network time.
+
+Voices (`--inworld_tts_voice_id`): Alex, Ashley, Craig, Deborah, Dennis, Dominus, Edward, Elizabeth, Hades, Heitor, Julia, Maitê, Mark, Olivia, Pixie, Priya, Ronald, Sarah, Shaun, Theodore, Timothy, Wendy. A realtime client can also switch voice per session or per response through the standard `session.audio.output.voice` field.
+
+`--inworld_tts_transport` selects how the request is sent:
+
+- `auto` (default) opens a persistent WebSocket and falls back to HTTP if it cannot be established, then stays on HTTP for the rest of the process rather than paying the connect timeout every turn.
+- `ws` keeps the persistent bidirectional WebSocket, which removes the handshake from the critical path.
+- `http` streams NDJSON over `POST /tts/v1/voice:stream`.
+
+Audio is requested as LINEAR16 at 16 kHz, which is the pipeline's own rate, so the common path does no resampling. Any other `--inworld_tts_sample_rate` is resampled to 16 kHz locally.
 
 ## Run Modes
 

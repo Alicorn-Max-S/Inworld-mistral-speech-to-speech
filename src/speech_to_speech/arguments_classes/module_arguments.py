@@ -36,10 +36,11 @@ class ModuleArguments:
             "Default is 'responses-api'."
         },
     )
-    tts: Optional[Literal["chatTTS", "facebookMMS", "pocket", "kokoro", "qwen3"]] = field(
+    tts: Optional[Literal["chatTTS", "facebookMMS", "pocket", "kokoro", "qwen3", "inworld"]] = field(
         default="qwen3",
         metadata={
-            "help": "The TTS to use. Either 'chatTTS', 'facebookMMS', 'pocket', 'kokoro', or 'qwen3'. Default is 'qwen3'."
+            "help": "The TTS to use. Either 'chatTTS', 'facebookMMS', 'pocket', 'kokoro', 'qwen3', or "
+            "'inworld' (the network-backed Inworld TTS API). Default is 'qwen3'."
         },
     )
     log_level: str = field(
