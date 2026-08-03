@@ -161,6 +161,7 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 | STT | [MLX Audio Whisper](https://github.com/huggingface/mlx-audio) | Apple Silicon | built-in on macOS |
 | STT | [Paraformer](https://github.com/modelscope/FunASR) | CUDA / CPU | `paraformer` |
 | LLM | OpenAI-compatible API (`responses-api`, `chat-completions`) | hosted providers or self-hosted servers | built-in |
+| LLM | [Mistral API](https://docs.mistral.ai/) (`mistral`) | hosted | built-in |
 | LLM | [Transformers](https://huggingface.co/models?pipeline_tag=text-generation&sort=trending) | CUDA / CPU | built-in |
 | LLM | [mlx-lm](https://github.com/ml-explore/mlx-lm) | Apple Silicon | built-in on macOS |
 | TTS | [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) (default) | GGML / CUDA on Linux, mlx-audio on macOS | built-in |
@@ -168,8 +169,67 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 | TTS | [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) | CPU / CUDA | `pocket` |
 | TTS | [ChatTTS](https://github.com/2noise/ChatTTS) | CUDA / CPU | `chattts` |
 | TTS | [MMS TTS](https://huggingface.co/docs/transformers/model_doc/mms) | CUDA / CPU | `facebook-mms` |
+| TTS | [Inworld TTS](https://inworld.ai/tts-api) | hosted (streaming WebSocket / HTTP) | built-in |
 
 Select implementations with `--stt`, `--llm_backend`, and `--tts`. Run `speech-to-speech -h` for exact values and backend-specific flags.
+
+## Mistral Backend
+
+`--llm_backend mistral` talks to [Mistral](https://docs.mistral.ai/) at `https://api.mistral.ai/v1`. It reuses the Chat Completions client, so tool calling and streaming behave exactly as they do on `chat-completions`, with two differences that matter for a voice agent:
+
+- **Reasoning is stripped before it can be spoken.** Mistral emits its thinking either as structured `thinking` content parts or as a `<think>…</think>` span ahead of the answer. Both are filtered out of the audio path *and* out of the history write-back, so a follow-up turn is not re-primed with the model's own reasoning.
+- **Sentences are handed to TTS one at a time** (`--stream_batch_sentences 1`, the default for this backend) so the first sentence starts synthesising as early as possible.
+
+The API key comes from `--mistral_api_key` or the `MISTRAL_API_KEY` environment variable; startup fails immediately if neither is set, rather than surfacing a 401 mid-conversation.
+
+```bash
+export MISTRAL_API_KEY=...
+
+speech-to-speech \
+    --mode realtime \
+    --stt parakeet-tdt \
+    --llm_backend mistral \
+    --model_name mistral-small-latest \
+    --tts qwen3
+```
+
+`--mistral_reasoning_effort` accepts `none` (default), `low`, `medium`, or `high`. `none` omits the parameter entirely, which is what a voice agent wants and what every model accepts; the other values are sent as the `reasoning_effort` request parameter and are rejected by models without an adjustable reasoning level.
+
+## Inworld TTS
+
+`--tts inworld` streams speech from the [Inworld TTS API](https://inworld.ai/tts-api) instead of running a local model. Audio chunks are forwarded downstream as they decode — a whole utterance is never buffered — and an interruption abandons the in-flight request immediately, so no orphaned audio plays after a barge-in.
+
+The API key comes from `--inworld_tts_api_key` or the `INWORLD_API_KEY` environment variable. Inworld issues the key already base64-encoded, so it is sent verbatim as `Authorization: Basic <key>`; do not re-encode it.
+
+```bash
+export INWORLD_API_KEY=...
+
+speech-to-speech \
+    --mode realtime \
+    --stt parakeet-tdt \
+    --llm_backend mistral \
+    --tts inworld \
+    --inworld_tts_model_id inworld-tts-1.5-mini \
+    --inworld_tts_voice_id Ashley
+```
+
+| `--inworld_tts_model_id` | Size | Vendor P90 latency | Languages |
+| --- | --- | --- | --- |
+| `inworld-tts-1.5-mini` (default) | 1B | sub-130 ms | 15 |
+| `inworld-tts-1.5-max` | 8B | sub-250 ms | 15 |
+| `inworld-tts-2` | research preview | sub-250 ms | 15 GA + 90+ experimental |
+
+Latency figures are the vendor's published full-stack P90 and are useful only as a relative ordering; your own numbers will include local network time.
+
+Voices (`--inworld_tts_voice_id`): Alex, Ashley, Craig, Deborah, Dennis, Dominus, Edward, Elizabeth, Hades, Heitor, Julia, Maitê, Mark, Olivia, Pixie, Priya, Ronald, Sarah, Shaun, Theodore, Timothy, Wendy. A realtime client can also switch voice per session or per response through the standard `session.audio.output.voice` field.
+
+`--inworld_tts_transport` selects how the request is sent:
+
+- `auto` (default) opens a persistent WebSocket and falls back to HTTP if it cannot be established, then stays on HTTP for the rest of the process rather than paying the connect timeout every turn.
+- `ws` keeps the persistent bidirectional WebSocket, which removes the handshake from the critical path.
+- `http` streams NDJSON over `POST /tts/v1/voice:stream`.
+
+Audio is requested as LINEAR16 at 16 kHz, which is the pipeline's own rate, so the common path does no resampling. Any other `--inworld_tts_sample_rate` is resampled to 16 kHz locally.
 
 ## Run Modes
 
@@ -321,7 +381,7 @@ The server implements the core Realtime event set: `input_audio_buffer.append`, 
 
 With `--enable_llm_proxy`, the realtime server also exposes the remote LLM it is configured with as a plain OpenAI compatible endpoint, so a client can run side tasks (summaries, titles, background agents) with tools and streaming, fully concurrent with the voice conversation and never interrupted by new speech:
 
-* `POST /v1/chat/completions` when running `--llm_backend chat-completions`
+* `POST /v1/chat/completions` when running `--llm_backend chat-completions` or `--llm_backend mistral`
 * `POST /v1/responses` when running `--llm_backend responses-api`
 
 The server performs no authentication and no throttling of its own. Enable the proxy only on a trusted network, or deploy the server behind a gateway that owns access control. The s2s-endpoint compute replica is such a gateway: it opens these paths only to clients that created their session with an HF token, checks the API key against that token, and applies a rate limit per user. Point the stock OpenAI SDK at whichever host you talk to; this server ignores the API key (a gateway in front decides what it must be):
@@ -336,7 +396,7 @@ completion = llm.chat.completions.create(
 )
 ```
 
-Requests are stateless (send the full message list each time) and are proxied to the configured upstream with the key held by the server, which never reaches clients. The `model` field is always overwritten with the server configured `--model_name`. The proxy is off by default, requires a remote backend (`chat-completions` or `responses-api`), and answers 501 with the reason otherwise.
+Requests are stateless (send the full message list each time) and are proxied to the configured upstream with the key held by the server, which never reaches clients. The `model` field is always overwritten with the server configured `--model_name`. The proxy is off by default, requires a remote backend (`chat-completions`, `responses-api`, or `mistral`), and answers 501 with the reason otherwise.
 
 ## LLM Backends
 
@@ -350,6 +410,8 @@ Two API backends are available, sharing the same `--responses_api_*` connection 
 
 - `--llm_backend responses-api` (default) targets `/v1/responses`.
 - `--llm_backend chat-completions` targets `/v1/chat/completions`.
+
+A third, `--llm_backend mistral`, targets the Mistral API specifically and uses its own `--mistral_*` flags. See [Mistral Backend](#mistral-backend).
 
 The examples below pair Parakeet TDT for local STT and Qwen3-TTS for local TTS with different LLM backends.
 
