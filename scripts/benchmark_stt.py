@@ -4,24 +4,42 @@ STT Benchmarking Script
 This script benchmarks different Speech-to-Text (STT) handlers to compare their performance.
 Measures: inference time, warmup time, memory usage, and transcription quality.
 
-Usage:
+Two modes:
+
+*Ad-hoc* — time named handlers on one clip:
+
     python benchmark_stt.py --audio_file path/to/audio.wav --iterations 10
     python benchmark_stt.py --audio_file path/to/audio.wav --handlers whisper mlx-audio-whisper
+
+*Registry* — measure the curated presets and write the numbers the demo's
+speed/accuracy bars are drawn from back into the registry:
+
+    python benchmark_stt.py --models all --json src/speech_to_speech/STT/stt_models.json --clips clips/
+
+Every clip is a .wav; a sibling .txt with the same stem is its reference
+transcript, and WER is only reported for clips that have one. RTFx is total
+audio seconds divided by total inference seconds, so it is directly comparable
+with the Open ASR Leaderboard figure the registry ships as its seed. Results are
+stamped with `measured_on` naming this machine, replacing the leaderboard
+citation for that model — the bars then describe the hardware you actually run.
 """
 
 import argparse
 import json
 import logging
+import platform
+import re
+import socket
 import time
 from pathlib import Path
 from queue import Queue
 from threading import Event
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
 
-from speech_to_speech.pipeline.messages import VADAudio
+from speech_to_speech.pipeline.messages import Transcription, VADAudio
 
 logging.basicConfig(
     level=logging.INFO,
@@ -330,13 +348,248 @@ def save_results(results: List[BenchmarkResult], output_file: str):
     logger.info(f"Results saved to: {output_file}")
 
 
+# ── Registry mode ───────────────────────────────────────────────────────────
+# Measures the curated presets and writes RTFx / WER back into stt_models.json,
+# which is the only thing the demo's bars are computed from.
+
+_PUNCTUATION = re.compile(r"[^\w\s']", flags=re.UNICODE)
+
+
+def normalize_for_wer(text: str) -> List[str]:
+    """Lowercase, drop punctuation, collapse whitespace — then split to words."""
+    cleaned = _PUNCTUATION.sub(" ", text.lower())
+    return cleaned.split()
+
+
+def word_error_rate(reference: str, hypothesis: str) -> Optional[float]:
+    """Standard WER in percent, or None when the reference is empty."""
+    ref = normalize_for_wer(reference)
+    hyp = normalize_for_wer(hypothesis)
+    if not ref:
+        return None
+
+    # Levenshtein over words, one row at a time.
+    previous = list(range(len(hyp) + 1))
+    for i, ref_word in enumerate(ref, start=1):
+        current = [i]
+        for j, hyp_word in enumerate(hyp, start=1):
+            substitution = previous[j - 1] + (ref_word != hyp_word)
+            current.append(min(previous[j] + 1, current[j - 1] + 1, substitution))
+        previous = current
+    return 100.0 * previous[-1] / len(ref)
+
+
+def load_clips(clips_dir: str) -> List[Tuple[str, np.ndarray, Optional[str]]]:
+    """Load every .wav under *clips_dir*, pairing each with its .txt reference."""
+    directory = Path(clips_dir)
+    if not directory.is_dir():
+        raise SystemExit(f"--clips must be a directory of .wav files: {clips_dir}")
+
+    clips = []
+    for wav_path in sorted(directory.glob("*.wav")):
+        reference_path = wav_path.with_suffix(".txt")
+        reference = reference_path.read_text(encoding="utf-8").strip() if reference_path.exists() else None
+        clips.append((wav_path.stem, load_audio(str(wav_path)), reference))
+    if not clips:
+        raise SystemExit(f"No .wav files found in {clips_dir}")
+    return clips
+
+
+def device_label(device: Optional[str]) -> str:
+    """A human-readable name for the machine these numbers describe."""
+    host = socket.gethostname()
+    if device and device != "auto":
+        return f"{host} ({device})"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return f"{host} (cuda: {torch.cuda.get_device_name(0)})"
+        if platform.system() == "Darwin" and torch.backends.mps.is_available():
+            return f"{host} (mps: {platform.machine()})"
+    except Exception:
+        pass
+    return f"{host} ({platform.machine()})"
+
+
+def _build_registry_handler(model_id: str, device: Optional[str]) -> Any:
+    """Build one preset exactly as the pipeline would, live transcription off."""
+    from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
+    from speech_to_speech.arguments_classes.parakeet_tdt_arguments import ParakeetTDTSTTHandlerArguments
+    from speech_to_speech.arguments_classes.stt_preset_arguments import STTPresetHandlerArguments
+    from speech_to_speech.s2s_pipeline import build_stt_preset_handler
+
+    parakeet_kwargs = ParakeetTDTSTTHandlerArguments()
+    preset_kwargs = STTPresetHandlerArguments()
+    if device:
+        parakeet_kwargs.parakeet_tdt_device = device
+        preset_kwargs.moonshine_streaming_device = device
+        preset_kwargs.qwen3_asr_device = device
+
+    return build_stt_preset_handler(
+        model_id,
+        # Live transcription is a display feature; measuring it would mix the
+        # progressive passes into the final-turn timing.
+        module_kwargs=ModuleArguments(stt=model_id, enable_live_transcription=False),
+        stop_event=Event(),
+        spoken_prompt_queue=Queue(),
+        text_prompt_queue=Queue(),
+        parakeet_tdt_stt_handler_kwargs=parakeet_kwargs,
+        stt_preset_handler_kwargs=preset_kwargs,
+    )
+
+
+def benchmark_registry_model(
+    model_id: str,
+    clips: Sequence[Tuple[str, np.ndarray, Optional[str]]],
+    iterations: int,
+    device: Optional[str],
+) -> Dict[str, Any]:
+    """Measure RTFx (and WER where references exist) for one registry model."""
+    logger.info("Measuring %s ...", model_id)
+    handler = _build_registry_handler(model_id, device)
+
+    total_audio_s = 0.0
+    total_inference_s = 0.0
+    wers: List[float] = []
+    try:
+        # One untimed pass per clip so lazy graph/kernel compilation is not
+        # charged to the first measured iteration.
+        for _, audio, _ in clips:
+            for _ in handler.process(VADAudio(audio=audio)):
+                pass
+
+        for iteration in range(iterations):
+            for name, audio, reference in clips:
+                start = time.perf_counter()
+                text = ""
+                for output in handler.process(VADAudio(audio=audio)):
+                    if isinstance(output, Transcription):
+                        text = output.text
+                elapsed = time.perf_counter() - start
+
+                total_audio_s += len(audio) / 16000
+                total_inference_s += elapsed
+                if reference and iteration == 0:
+                    clip_wer = word_error_rate(reference, text)
+                    if clip_wer is not None:
+                        wers.append(clip_wer)
+                        logger.info("  %s / %s: %.2fs, WER %.2f%%", model_id, name, elapsed, clip_wer)
+                    continue
+                logger.info("  %s / %s: %.2fs", model_id, name, elapsed)
+    finally:
+        handler.cleanup()
+
+    rtfx = total_audio_s / total_inference_s if total_inference_s > 0 else None
+    wer = sum(wers) / len(wers) if wers else None
+    logger.info(
+        "%s: RTFx %s, WER %s",
+        model_id,
+        f"{rtfx:.1f}" if rtfx else "n/a",
+        f"{wer:.2f}%" if wer is not None else "n/a (no reference transcripts)",
+    )
+    return {"model_id": model_id, "rtfx": rtfx, "wer": wer, "audio_s": total_audio_s}
+
+
+def run_registry_benchmark(
+    model_ids: Sequence[str],
+    clips_dir: str,
+    iterations: int,
+    registry_path: Optional[str],
+    device: Optional[str],
+) -> None:
+    from speech_to_speech.STT.model_registry import STTModelRegistry
+
+    registry = STTModelRegistry.load(registry_path)
+    if list(model_ids) == ["all"]:
+        model_ids = registry.selectable_ids()
+
+    unknown = [m for m in model_ids if registry.find(m) is None]
+    if unknown:
+        raise SystemExit(f"Unknown model id(s): {', '.join(unknown)}. Known: {', '.join(registry.selectable_ids())}")
+
+    clips = load_clips(clips_dir)
+    logger.info(
+        "Measuring %d model(s) over %d clip(s) x %d iteration(s)",
+        len(model_ids),
+        len(clips),
+        iterations,
+    )
+    if not any(reference for _, _, reference in clips):
+        logger.warning(
+            "No .txt reference transcripts alongside the clips — WER stays unmeasured "
+            "and the accuracy bars will keep showing 'not measured'."
+        )
+
+    measured_on = device_label(device)
+    results = []
+    for model_id in model_ids:
+        try:
+            result = benchmark_registry_model(model_id, clips, iterations, device)
+        except Exception as exc:
+            logger.error("Skipping %s: %s", model_id, exc, exc_info=True)
+            continue
+        results.append(result)
+        registry = registry.with_measurement(
+            model_id,
+            rtfx=result["rtfx"],
+            wer=result["wer"],
+            measured_on=measured_on,
+        )
+
+    if not results:
+        raise SystemExit("Nothing was measured; the registry is unchanged.")
+
+    if registry_path:
+        registry.save(registry_path)
+        logger.info("Wrote measurements for %d model(s) to %s", len(results), registry_path)
+    else:
+        logger.info("No --json path given; measurements were not written back.")
+
+    print("\n" + "=" * 80)
+    print(f"REGISTRY MEASUREMENTS ({measured_on})")
+    print("=" * 80)
+    for model in registry.models:
+        if model.id not in {r["model_id"] for r in results}:
+            continue
+        bars = registry.bars(model)
+        speed = f"{bars.speed:.0f}%" if bars.speed is not None else "not measured"
+        accuracy = f"{bars.accuracy:.0f}%" if bars.accuracy is not None else "not measured"
+        print(f"\n  {model.label} ({model.id})")
+        print(f"    RTFx: {model.rtfx:.1f}" if model.rtfx else "    RTFx: not measured")
+        print(f"    WER:  {model.wer:.2f}%" if model.wer is not None else "    WER:  not measured")
+        print(f"    bars: speed {speed}, accuracy {accuracy}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Benchmark STT handlers")
     parser.add_argument(
         "--audio_file",
         type=str,
-        required=True,
-        help="Path to audio file for benchmarking"
+        help="Path to audio file for benchmarking (ad-hoc mode)"
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        help="Registry model ids to measure, or 'all'. Selects registry mode."
+    )
+    parser.add_argument(
+        "--clips",
+        type=str,
+        default="clips",
+        help="Directory of .wav clips (with optional matching .txt references) for registry mode"
+    )
+    parser.add_argument(
+        "--json",
+        type=str,
+        default=None,
+        help="Registry file to update with the measured RTFx/WER (registry mode)"
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Device to run the models on ('cuda', 'mps', 'cpu'). Defaults to each handler's auto-detection."
     )
     parser.add_argument(
         "--handlers",
@@ -358,6 +611,14 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.models:
+        run_registry_benchmark(args.models, args.clips, args.iterations, args.json, args.device)
+        logger.info("Benchmarking complete!")
+        return
+
+    if not args.audio_file:
+        parser.error("one of --audio_file (ad-hoc mode) or --models (registry mode) is required")
 
     # Validate audio file exists
     if not Path(args.audio_file).exists():

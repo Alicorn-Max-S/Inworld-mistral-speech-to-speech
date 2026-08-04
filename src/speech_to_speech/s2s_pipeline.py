@@ -11,7 +11,7 @@ from queue import Queue
 from sys import platform
 from threading import Event
 from types import FrameType
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import nltk
 import torch
@@ -50,6 +50,7 @@ from speech_to_speech.arguments_classes.responses_api_language_model_arguments i
 )
 from speech_to_speech.arguments_classes.socket_receiver_arguments import SocketReceiverArguments
 from speech_to_speech.arguments_classes.socket_sender_arguments import SocketSenderArguments
+from speech_to_speech.arguments_classes.stt_preset_arguments import STTPresetHandlerArguments
 from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
 from speech_to_speech.arguments_classes.websocket_streamer_arguments import WebSocketStreamerArguments
 from speech_to_speech.arguments_classes.whisper_stt_arguments import WhisperSTTHandlerArguments
@@ -71,6 +72,9 @@ from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.VAD.vad_handler import VADHandler
+
+if TYPE_CHECKING:
+    from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
 # Ensure that the necessary NLTK resources are available
 try:
@@ -104,6 +108,7 @@ class ParsedArguments:
     faster_whisper_stt_handler_kwargs: FasterWhisperSTTHandlerArguments
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments
+    stt_preset_handler_kwargs: STTPresetHandlerArguments
     language_model_handler_kwargs: LanguageModelHandlerArguments
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments
     mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments
@@ -135,6 +140,11 @@ def rename_args(args: Any, prefix: str) -> None:
 RemoteLanguageModelArguments = ResponsesApiLanguageModelHandlerArguments | MistralLanguageModelHandlerArguments
 
 REMOTE_LLM_BACKENDS = ("responses-api", "chat-completions", "mistral")
+
+# The curated local STT ladder the demo's Settings window offers, and the only
+# STTs that can be swapped at runtime. Kept in sync with `preset`/`handler` in
+# STT/stt_models.json — see tests/test_stt_model_registry.py, which asserts it.
+STT_PRESET_IDS = ("moonshine-streaming", "parakeet-tdt", "qwen3-asr")
 
 
 def remote_lm_kwargs(
@@ -216,6 +226,7 @@ def parse_arguments() -> ParsedArguments:
             FasterWhisperSTTHandlerArguments,
             MLXAudioWhisperSTTHandlerArguments,
             ParakeetTDTSTTHandlerArguments,
+            STTPresetHandlerArguments,
             _lm_class,
             ChatTTSHandlerArguments,
             FacebookMMSTTSHandlerArguments,
@@ -246,6 +257,7 @@ def parse_arguments() -> ParsedArguments:
         faster_whisper_stt_handler_kwargs=by_type[FasterWhisperSTTHandlerArguments],
         mlx_audio_whisper_stt_handler_kwargs=by_type[MLXAudioWhisperSTTHandlerArguments],
         parakeet_tdt_stt_handler_kwargs=by_type[ParakeetTDTSTTHandlerArguments],
+        stt_preset_handler_kwargs=by_type[STTPresetHandlerArguments],
         language_model_handler_kwargs=by_type.get(LanguageModelHandlerArguments, LanguageModelHandlerArguments()),
         # The OpenAI-compatible slot holds whichever class was registered:
         # ChatCompletions... (a subclass) for chat-completions, else ResponsesApi....
@@ -355,6 +367,7 @@ def prepare_all_args(
     faster_whisper_stt_handler_kwargs: FasterWhisperSTTHandlerArguments,
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments,
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
     mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
@@ -372,6 +385,7 @@ def prepare_all_args(
         paraformer_stt_handler_kwargs,
         mlx_audio_whisper_stt_handler_kwargs,
         parakeet_tdt_stt_handler_kwargs,
+        stt_preset_handler_kwargs,
         language_model_handler_kwargs,
         responses_api_language_model_handler_kwargs,
         mistral_language_model_handler_kwargs,
@@ -436,6 +450,7 @@ def _build_pipeline_handlers(
     paraformer_stt_handler_kwargs: ParaformerSTTHandlerArguments,
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments,
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
     mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
@@ -481,6 +496,7 @@ def _build_pipeline_handlers(
         paraformer_stt_handler_kwargs,
         mlx_audio_whisper_stt_handler_kwargs,
         parakeet_tdt_stt_handler_kwargs,
+        stt_preset_handler_kwargs,
     )
 
     lm = get_llm_handler(
@@ -528,6 +544,7 @@ def _build_realtime_pipeline_unit(
     paraformer_stt_handler_kwargs: ParaformerSTTHandlerArguments,
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments,
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
     mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
@@ -553,6 +570,7 @@ def _build_realtime_pipeline_unit(
     paraformer_kw = deepcopy(paraformer_stt_handler_kwargs)
     mlx_audio_whisper_kw = deepcopy(mlx_audio_whisper_stt_handler_kwargs)
     parakeet_kw = deepcopy(parakeet_tdt_stt_handler_kwargs)
+    stt_preset_kw = deepcopy(stt_preset_handler_kwargs)
     lm_kw = deepcopy(language_model_handler_kwargs)
     responses_api_kw = deepcopy(responses_api_language_model_handler_kwargs)
     mistral_kw = deepcopy(mistral_language_model_handler_kwargs)
@@ -630,6 +648,7 @@ def _build_realtime_pipeline_unit(
         paraformer_stt_handler_kwargs=paraformer_kw,
         mlx_audio_whisper_stt_handler_kwargs=mlx_audio_whisper_kw,
         parakeet_tdt_stt_handler_kwargs=parakeet_kw,
+        stt_preset_handler_kwargs=stt_preset_kw,
         language_model_handler_kwargs=lm_kw,
         responses_api_language_model_handler_kwargs=responses_api_kw,
         mistral_language_model_handler_kwargs=mistral_kw,
@@ -669,6 +688,7 @@ def build_pipeline(
     paraformer_stt_handler_kwargs: ParaformerSTTHandlerArguments,
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments,
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
     language_model_handler_kwargs: LanguageModelHandlerArguments,
     responses_api_language_model_handler_kwargs: ResponsesApiLanguageModelHandlerArguments,
     mistral_language_model_handler_kwargs: MistralLanguageModelHandlerArguments,
@@ -733,6 +753,7 @@ def build_pipeline(
                 paraformer_stt_handler_kwargs=paraformer_stt_handler_kwargs,
                 mlx_audio_whisper_stt_handler_kwargs=mlx_audio_whisper_stt_handler_kwargs,
                 parakeet_tdt_stt_handler_kwargs=parakeet_tdt_stt_handler_kwargs,
+                stt_preset_handler_kwargs=stt_preset_handler_kwargs,
                 language_model_handler_kwargs=language_model_handler_kwargs,
                 responses_api_language_model_handler_kwargs=responses_api_language_model_handler_kwargs,
                 mistral_language_model_handler_kwargs=mistral_language_model_handler_kwargs,
@@ -835,6 +856,7 @@ def build_pipeline(
         paraformer_stt_handler_kwargs=paraformer_stt_handler_kwargs,
         mlx_audio_whisper_stt_handler_kwargs=mlx_audio_whisper_stt_handler_kwargs,
         parakeet_tdt_stt_handler_kwargs=parakeet_tdt_stt_handler_kwargs,
+        stt_preset_handler_kwargs=stt_preset_handler_kwargs,
         language_model_handler_kwargs=language_model_handler_kwargs,
         responses_api_language_model_handler_kwargs=responses_api_language_model_handler_kwargs,
         mistral_language_model_handler_kwargs=mistral_language_model_handler_kwargs,
@@ -860,6 +882,7 @@ def get_stt_handler(
     paraformer_stt_handler_kwargs: ParaformerSTTHandlerArguments,
     mlx_audio_whisper_stt_handler_kwargs: MLXAudioWhisperSTTHandlerArguments,
     parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
 ) -> BaseHandler[STTIn, STTOut]:
     from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
@@ -867,6 +890,33 @@ def get_stt_handler(
         if speculative_turns is not None:
             handler.speculative_turns = speculative_turns
         return handler
+
+    if module_kwargs.stt in STT_PRESET_IDS:
+        from speech_to_speech.STT.switchable_stt_handler import SwitchableSTTHandler
+
+        # The three curated presets are interchangeable at runtime (see
+        # POST /v1/stt/model), so they are built behind a wrapper that can load a
+        # different one without restarting the pipeline. Every other STT keeps
+        # the plain single-handler path.
+        def build_preset(model_id: str) -> BaseSTTHandler:
+            return build_stt_preset_handler(
+                model_id,
+                module_kwargs=module_kwargs,
+                stop_event=stop_event,
+                spoken_prompt_queue=spoken_prompt_queue,
+                text_prompt_queue=text_prompt_queue,
+                parakeet_tdt_stt_handler_kwargs=parakeet_tdt_stt_handler_kwargs,
+                stt_preset_handler_kwargs=stt_preset_handler_kwargs,
+            )
+
+        return with_speculative_turns(
+            SwitchableSTTHandler(
+                stop_event,
+                queue_in=spoken_prompt_queue,
+                queue_out=text_prompt_queue,
+                setup_kwargs={"factory": build_preset, "model_id": module_kwargs.stt},
+            )
+        )
 
     if module_kwargs.stt == "whisper":
         from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
@@ -925,28 +975,76 @@ def get_stt_handler(
                 setup_kwargs=vars(faster_whisper_stt_handler_kwargs),
             )
         )
-    elif module_kwargs.stt == "parakeet-tdt":
-        from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
-
-        # Add live transcription parameters to setup_kwargs
-        setup_kwargs = {
-            **vars(parakeet_tdt_stt_handler_kwargs),
-            "enable_live_transcription": module_kwargs.enable_live_transcription,
-            "live_transcription_update_interval": module_kwargs.live_transcription_update_interval,
-        }
-
-        return with_speculative_turns(
-            ParakeetTDTSTTHandler(
-                stop_event,
-                queue_in=spoken_prompt_queue,
-                queue_out=text_prompt_queue,
-                setup_kwargs=setup_kwargs,
-            )
-        )
     else:
         raise ValueError(
-            "The STT should be either whisper, whisper-mlx, mlx-audio-whisper, faster-whisper, parakeet-tdt, or paraformer."
+            "The STT should be one of: "
+            "whisper, whisper-mlx, mlx-audio-whisper, faster-whisper, paraformer, "
+            f"{', '.join(STT_PRESET_IDS)}."
         )
+
+
+def build_stt_preset_handler(
+    model_id: str,
+    *,
+    module_kwargs: ModuleArguments,
+    stop_event: Event,
+    spoken_prompt_queue: Queue[VADOutItem],
+    text_prompt_queue: Queue[STTOutItem],
+    parakeet_tdt_stt_handler_kwargs: ParakeetTDTSTTHandlerArguments,
+    stt_preset_handler_kwargs: STTPresetHandlerArguments,
+) -> "BaseSTTHandler":
+    """Construct one of the curated STT presets by its registry id.
+
+    Called at startup and again whenever ``POST /v1/stt/model`` swaps the loaded
+    model, so it must be able to build any preset from the arguments the process
+    was started with — which is why every preset's flags are parsed regardless of
+    which one is selected.
+    """
+    from speech_to_speech.STT.model_registry import STTModelRegistry
+
+    live_transcription_kwargs = {
+        "enable_live_transcription": module_kwargs.enable_live_transcription,
+        "live_transcription_update_interval": module_kwargs.live_transcription_update_interval,
+    }
+
+    if model_id == "parakeet-tdt":
+        from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
+
+        return ParakeetTDTSTTHandler(
+            stop_event,
+            queue_in=spoken_prompt_queue,
+            queue_out=text_prompt_queue,
+            setup_kwargs={**vars(parakeet_tdt_stt_handler_kwargs), **live_transcription_kwargs},
+        )
+
+    if model_id == "moonshine-streaming":
+        from speech_to_speech.STT.moonshine_streaming_handler import MoonshineStreamingSTTHandler
+
+        return MoonshineStreamingSTTHandler(
+            stop_event,
+            queue_in=spoken_prompt_queue,
+            queue_out=text_prompt_queue,
+            setup_kwargs={
+                **stt_preset_handler_kwargs.handler_kwargs("moonshine_streaming"),
+                **live_transcription_kwargs,
+            },
+        )
+
+    if model_id == "qwen3-asr":
+        from speech_to_speech.STT.qwen3_asr_handler import Qwen3ASRSTTHandler
+
+        return Qwen3ASRSTTHandler(
+            stop_event,
+            queue_in=spoken_prompt_queue,
+            queue_out=text_prompt_queue,
+            setup_kwargs={
+                **stt_preset_handler_kwargs.handler_kwargs("qwen3_asr"),
+                **live_transcription_kwargs,
+            },
+        )
+
+    known = ", ".join(STTModelRegistry.load().selectable_ids())
+    raise ValueError(f"Unknown STT preset {model_id!r}. Available presets: {known}.")
 
 
 def get_llm_handler(
@@ -1120,6 +1218,7 @@ def main() -> None:
         args.faster_whisper_stt_handler_kwargs,
         args.mlx_audio_whisper_stt_handler_kwargs,
         args.parakeet_tdt_stt_handler_kwargs,
+        args.stt_preset_handler_kwargs,
         args.language_model_handler_kwargs,
         args.responses_api_language_model_handler_kwargs,
         args.mistral_language_model_handler_kwargs,
@@ -1166,6 +1265,7 @@ def main() -> None:
         args.paraformer_stt_handler_kwargs,
         args.mlx_audio_whisper_stt_handler_kwargs,
         args.parakeet_tdt_stt_handler_kwargs,
+        args.stt_preset_handler_kwargs,
         args.language_model_handler_kwargs,
         args.responses_api_language_model_handler_kwargs,
         args.mistral_language_model_handler_kwargs,
