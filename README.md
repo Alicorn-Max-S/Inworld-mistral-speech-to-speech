@@ -155,6 +155,8 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 |---|---|---|---|
 | VAD | [Silero VAD v5](https://github.com/snakers4/silero-vad) | all | built-in |
 | STT | [Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (default) | CUDA / CPU through nano-parakeet, Apple Silicon through MLX | built-in |
+| STT | [Moonshine Streaming Tiny](https://huggingface.co/moonshine-ai/moonshine-streaming-tiny) | CUDA / CPU / Apple Silicon through Transformers | built-in |
+| STT | [Qwen3-ASR 1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) | CUDA / CPU / Apple Silicon through Transformers | built-in |
 | STT | [Whisper](https://huggingface.co/docs/transformers/en/model_doc/whisper) through Transformers | CUDA / CPU | built-in |
 | STT | [Faster Whisper](https://github.com/SYSTRAN/faster-whisper) | CUDA / CPU | `faster-whisper` |
 | STT | [Lightning Whisper MLX](https://github.com/mustafaaljadery/lightning-whisper-mlx) | Apple Silicon | `whisper-mlx` |
@@ -172,6 +174,63 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 | TTS | [Inworld TTS](https://inworld.ai/tts-api) | hosted (streaming WebSocket / HTTP) | built-in |
 
 Select implementations with `--stt`, `--llm_backend`, and `--tts`. Run `speech-to-speech -h` for exact values and backend-specific flags.
+
+## Local STT Presets
+
+Three of the STT backends form a curated ladder — genuinely different sizes, all streaming-capable, all permissively licensed — and are the ones the demo's Settings window offers as cards:
+
+| Preset | `--stt` | Params | Streaming | Languages | License |
+|---|---|---|---|---|---|
+| Speed | `moonshine-streaming` | 44.1M | native | en | MIT |
+| Balanced | `parakeet-tdt` (default) | 627M | chunked | 25 | CC-BY-4.0 |
+| Quality | `qwen3-asr` | 2.35B | native | 52 | Apache-2.0 |
+
+They live in [`src/speech_to_speech/STT/stt_models.json`](src/speech_to_speech/STT/stt_models.json) alongside two non-realtime models (IBM Granite Speech, Cohere Transcribe) that are listed for comparison only — they top the accuracy leaderboard but decode roughly an order of magnitude slower than Parakeet, which is a bad trade in a realtime loop, so no handler ships for them.
+
+### Honest speed and accuracy bars
+
+The registry drives the two bars on each preset card, and both are strict ratios of the best measured entry: `speed = rtfx / max(rtfx)` and `accuracy = min(wer) / wer`. A model with a sixth of the throughput fills a sixth of the bar, and the raw RTFx and WER numbers print next to every bar.
+
+Only figures with a citation ship in the registry — currently just Parakeet's leaderboard numbers. Everything else is `null` and renders as **not measured**, never as an invented bar. Published leaderboard figures are measured on an H100 and say little about your laptop, so measure locally:
+
+```bash
+make bench-stt CLIPS=path/to/clips
+```
+
+Each clip is a `.wav`; a sibling `.txt` with the same stem is its reference transcript. Clips without one still contribute to RTFx, they just can't contribute to WER. The results are written back into the registry with `measured_on` naming the machine, replacing the leaderboard citation — from then on the bars describe the hardware you actually run.
+
+### Switching preset at runtime
+
+Unlike the model pickers, changing STT loads different weights into RAM, so it is not a live change. The realtime server exposes it as its own endpoint, refused (409) while any session is active:
+
+```bash
+curl http://localhost:8080/v1/stt/models                 # registry + which model is loaded
+curl -X POST http://localhost:8080/v1/stt/model \
+     -H 'Content-Type: application/json' -d '{"model":"qwen3-asr"}'
+```
+
+## Model Selection From a Session
+
+The LLM model, its thinking level, and the TTS model are pure configuration — no weights are loaded to honour them — so a client can change them mid-conversation and the next response uses them, with no reconnect. They travel in a vendor-namespaced `s2s` block on `session.update`, since none of them are OpenAI Realtime fields:
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "type": "realtime",
+    "audio": { "output": { "voice": "Ashley" } },
+    "s2s": {
+      "llm_model": "mistral-medium-latest",
+      "reasoning_effort": "low",
+      "tts_model": "inworld-tts-1.5-max"
+    }
+  }
+}
+```
+
+Every field is optional, and one the client omits keeps its current value — changing the voice model does not reset the language model. The voice itself keeps flowing through the standard `session.audio.output.voice`. An unknown value is refused with an error event rather than silently dropped, and asking a model with no adjustable reasoning to think is reported as an error rather than having the parameter quietly removed.
+
+The demo's Settings window drives all of this: see [`demo/ui/models.js`](demo/ui/models.js). Its Mistral list is fetched live through the `/api/mistral-models` proxy (so the key stays server-side and the list can't rot), with a static fallback when that call can't be made.
 
 ## Mistral Backend
 
@@ -614,7 +673,7 @@ See [VADHandlerArguments](./src/speech_to_speech/arguments_classes/vad_arguments
 
 ### STT, LLM, and TTS Parameters
 
-`model_name`, `torch_dtype`, and `device` are exposed for each STT, LLM, and TTS implementation. STT and TTS parameters use the handler prefix, for example `--stt_model_name` or `--qwen3_tts_device`. LLM model selection and chat settings are shared across backends via unprefixed flags, for example `--model_name` and `--chat_size`; backend-specific flags use the `responses_api_` prefix for the `responses-api` and `chat-completions` backends and the `llm_` prefix for local backends.
+`model_name`, `torch_dtype`, and `device` are exposed for each STT, LLM, and TTS implementation. STT and TTS parameters use the handler prefix, for example `--stt_model_name`, `--qwen3_tts_device`, `--moonshine_streaming_device`, or `--qwen3_asr_compute_type`. LLM model selection and chat settings are shared across backends via unprefixed flags, for example `--model_name` and `--chat_size`; backend-specific flags use the `responses_api_` prefix for the `responses-api` and `chat-completions` backends and the `llm_` prefix for local backends.
 
 For example:
 

@@ -1647,6 +1647,149 @@ body.cam-on .footer {
   grid-template-columns: 1fr 1fr;
   gap: 12px;
 }
+@media (max-width: 560px) {
+  .field-row {
+    grid-template-columns: 1fr;
+  }
+}
+/* Grid items default to min-width:auto, so a select whose longest option is a
+   long string (the TTS models carry their latency inline) would widen its column
+   past the modal and push its neighbour out of view. */
+.field-row > .field {
+  min-width: 0;
+}
+.field select {
+  max-width: 100%;
+}
+
+.field select:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+/* ─── Local STT presets ──────────────────────────────────────────────────
+   Three cards, each carrying two bars. The bar lengths are ratios of the best
+   measured model (throughput up, error rate down), computed server-side from
+   the registry — so a model a sixth as fast draws a sixth of the bar. The raw
+   RTFx / WER always prints beside the bar, and a model nobody has benchmarked
+   shows a hollow track and says "not measured" instead of a fake length. */
+.stt-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stt-presets.busy {
+  opacity: 0.6;
+  cursor: progress;
+}
+.stt-empty {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.stt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  padding: 11px 12px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-dim);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.stt-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.stt-card:disabled {
+  cursor: default;
+}
+.stt-card.selected {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+}
+.stt-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.stt-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stt-card-name {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+}
+.stt-card-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.stt-card.selected .stt-card-tag {
+  color: var(--accent);
+}
+.stt-card-meta,
+.stt-card-source {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+.stt-card-source code {
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.stt-bar-row {
+  display: grid;
+  grid-template-columns: 58px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+.stt-bar-label {
+  color: var(--text-faint);
+}
+.stt-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+/* Nothing measured: a dashed, empty track, so an absent bar can't be mistaken
+   for a bar that happens to be very short. */
+.stt-bar.unmeasured {
+  background: none;
+  border: 1px dashed var(--border-strong);
+  height: 5px;
+}
+.stt-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 0.2s;
+}
+.stt-card:not(.selected) .stt-bar-fill {
+  background: var(--text-faint);
+}
+.stt-bar-value {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
 
 /* ─── Chat button + badge ────────────────────────────────────────────── */
 

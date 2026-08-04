@@ -22,9 +22,16 @@ the live Space, never locally (even with the LB exported for testing).
 disabled entirely (no session proxy, no queue, no metering, no sign-in) and the
 browser connects directly to that URL, shown read-only in Settings.
 
+The Settings window's model pickers go through here for the same reason the
+search key does: the Mistral key must not reach the browser. `/api/mistral-models`
+holds it server-side and returns only ids and capabilities.
+
 Endpoints:
   GET  /api/config           -> { search, lb, allowDirect, s2sUrl, rtc, iceServers, auth }
   GET  /api/me               -> login + tier + remaining budget (LB mode only)
+  GET  /api/mistral-models    -> chat-capable Mistral models (live, static fallback)
+  GET  /api/stt-models        -> the local STT registry + measured speed/accuracy bars
+  POST /api/stt-model         -> ask the pinned s2s server to load another STT preset
   POST /api/search           -> { results, answer }  Google via Serper.dev
   POST /api/calls            -> proxies the WebRTC SDP offer to <s2s>/v1/realtime/calls
   POST /api/session          -> proxies <LB>/session: a grant, or a queue ticket
@@ -128,11 +135,58 @@ def _webrtc_calls_url(s2s_url: str) -> str:
     return urlunsplit((scheme, parts.netloc, path.rstrip("/") + "/calls", parts.query, ""))
 
 
+def _s2s_http_url(s2s_url: str, path: str) -> str:
+    """An absolute HTTP URL on the s2s server's host, for its non-realtime routes.
+
+    Unlike `_webrtc_calls_url` the path replaces whatever the configured URL
+    carries rather than extending it: `/v1/stt/model` sits at the host root, not
+    under `/v1/realtime`.
+    """
+    s = s2s_url.strip()
+    if not s.startswith(("ws://", "wss://", "http://", "https://")):
+        s = "http://" + s
+    parts = urlsplit(s)
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    return urlunsplit((scheme, parts.netloc, path, "", ""))
+
+
 SERPER_URL = "https://google.serper.dev/search"
 # Cap results so the tool output stays small enough to feed back to the model.
 MAX_RESULTS = 5
 HERE = os.path.dirname(os.path.abspath(__file__))
 LB_USER_AGENT = "speech-to-speech-demo"
+
+# ── Model pickers ───────────────────────────────────────────────────────────
+# The Settings window offers a Mistral model, a thinking level, an Inworld model
+# and voice (all live, via session.update) plus a local STT preset (a model load,
+# so it goes through the s2s server and only between conversations).
+
+MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
+MISTRAL_BASE_URL = os.environ.get("MISTRAL_BASE_URL", "https://api.mistral.ai/v1").rstrip("/")
+
+# Shown when the live list can't be fetched (no key, or Mistral unreachable).
+# Mirrors MISTRAL_FALLBACK_MODELS / MISTRAL_FALLBACK_REASONING_MODELS in
+# speech_to_speech.LLM.mistral_language_model — duplicated because this server
+# runs in its own container without the package installed. tests/test_demo_server.py
+# asserts the two copies stay in step.
+MISTRAL_FALLBACK_MODELS = (
+    "mistral-small-latest",
+    "mistral-medium-latest",
+    "mistral-large-latest",
+    "magistral-medium-latest",
+    "codestral-latest",
+)
+MISTRAL_FALLBACK_REASONING_MODELS = frozenset(
+    {"mistral-small-latest", "mistral-medium-latest", "magistral-medium-latest"}
+)
+
+# Where to read the STT registry from. The demo container ships only demo/, so
+# the repo-relative path is the local-dev case and STT_MODELS_REGISTRY is how a
+# container deploy points at a mounted copy.
+STT_REGISTRY_CANDIDATES = [
+    os.environ.get("STT_MODELS_REGISTRY", "").strip(),
+    os.path.join(os.path.dirname(HERE), "src", "speech_to_speech", "STT", "stt_models.json"),
+]
 
 app = FastAPI(title="s2s-demo")
 
@@ -183,6 +237,10 @@ def config():
         # the env-pinned URL (never a client-supplied one), so the toggle is
         # offered exactly when that URL exists.
         "rtc": bool(SPEECH_TO_SPEECH_URL),
+        # Whether the STT preset can be switched from Settings. Same condition
+        # as `rtc` and for the same reason: /api/stt-model only forwards to the
+        # env-pinned URL, so without one the cards are informational only.
+        "sttSwitch": bool(SPEECH_TO_SPEECH_URL),
         "iceServers": RTC_ICE_SERVERS,
         "startupGreeting": STARTUP_GREETING,
         "auth": AUTH_ENABLED,
@@ -212,6 +270,162 @@ async def me(request: Request):
     if set_cookie:
         auth.set_anon_cookie(resp, set_cookie)
     return resp
+
+
+def _fallback_mistral_models() -> list[dict]:
+    return [
+        {"id": model, "reasoning": model in MISTRAL_FALLBACK_REASONING_MODELS}
+        for model in MISTRAL_FALLBACK_MODELS
+    ]
+
+
+def _chat_capable(entry: dict) -> bool:
+    """Whether a /v1/models entry is usable as the conversation model.
+
+    Mistral reports per-model capabilities; embedding, moderation and OCR models
+    have `completion_chat` false and have no business in the picker. An entry
+    that reports nothing is kept — better an extra option than a missing one.
+    """
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return True
+    return bool(capabilities.get("completion_chat", True))
+
+
+@app.get("/api/mistral-models")
+async def mistral_models():
+    """Chat-capable Mistral models, fetched live with the server-side key.
+
+    Fetched rather than hardcoded because Mistral's lineup churns: a list baked
+    into the client would quietly rot into offering models that no longer exist.
+    `source` tells the UI which it got, so a stale fallback list can say so
+    instead of pretending to be current.
+    """
+    if not MISTRAL_API_KEY:
+        return JSONResponse({"models": _fallback_mistral_models(), "source": "fallback", "reason": "no-key"})
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as http:
+            resp = await http.get(
+                f"{MISTRAL_BASE_URL}/models",
+                headers={"Authorization": f"Bearer {MISTRAL_API_KEY}"},
+            )
+    except httpx.RequestError as exc:
+        logger.warning("Mistral model list unreachable: %r", exc)
+        return JSONResponse({"models": _fallback_mistral_models(), "source": "fallback", "reason": "unreachable"})
+
+    if resp.status_code != 200:
+        # The body may name the reason (bad key, quota); it carries no secret.
+        logger.warning("Mistral model list failed %s: %s", resp.status_code, resp.text[:300])
+        return JSONResponse(
+            {"models": _fallback_mistral_models(), "source": "fallback", "reason": f"http-{resp.status_code}"}
+        )
+
+    entries = _safe_json(resp).get("data") or []
+    models = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("id") or not _chat_capable(entry):
+            continue
+        capabilities = entry.get("capabilities") if isinstance(entry.get("capabilities"), dict) else {}
+        models.append(
+            {
+                "id": entry["id"],
+                "name": entry.get("name") or entry["id"],
+                # Drives whether the thinking-level control is offered at all:
+                # a model with no adjustable reasoning gets it greyed out rather
+                # than silently ignoring the setting.
+                "reasoning": bool(
+                    capabilities.get("reasoning") or capabilities.get("adjustable_reasoning_effort")
+                ),
+            }
+        )
+
+    if not models:
+        return JSONResponse({"models": _fallback_mistral_models(), "source": "fallback", "reason": "empty"})
+    models.sort(key=lambda m: m["id"])
+    return JSONResponse({"models": models, "source": "live"})
+
+
+@app.get("/api/stt-models")
+def stt_models():
+    """The local STT registry, with the bars already computed from real numbers.
+
+    Served from the file rather than the s2s server so the cards render even
+    before a conversation exists. `available: false` when the registry can't be
+    found — the UI then says so rather than drawing empty bars.
+    """
+    for candidate in STT_REGISTRY_CANDIDATES:
+        if not candidate or not os.path.exists(candidate):
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                registry = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read the STT registry at %s: %r", candidate, exc)
+            continue
+        return JSONResponse({"available": True, **_with_bars(registry)})
+
+    logger.info("No STT registry found; the Settings window will show the presets as unavailable")
+    return JSONResponse({"available": False, "models": [], "presets": []})
+
+
+def _with_bars(registry: dict) -> dict:
+    """Add each model's bar fills, computed the same way the package does.
+
+    Speed is `rtfx / max(rtfx)` and accuracy is `min(wer) / wer`, both linear, so
+    a model with a sixth of the throughput draws a sixth of the bar. An
+    unmeasured figure yields None and the UI prints "not measured" — it never
+    invents a length.
+    """
+    models = [m for m in registry.get("models", []) if isinstance(m, dict)]
+    rtfx_values = [m["rtfx"] for m in models if isinstance(m.get("rtfx"), (int, float)) and m["rtfx"] > 0]
+    wer_values = [m["wer"] for m in models if isinstance(m.get("wer"), (int, float)) and m["wer"] > 0]
+    best_rtfx = max(rtfx_values) if rtfx_values else None
+    best_wer = min(wer_values) if wer_values else None
+
+    def _clamp(value: float) -> float:
+        return round(max(0.0, min(100.0, value)), 1)
+
+    out = []
+    for model in models:
+        rtfx = model.get("rtfx")
+        wer = model.get("wer")
+        speed = _clamp(100.0 * rtfx / best_rtfx) if best_rtfx and isinstance(rtfx, (int, float)) and rtfx > 0 else None
+        accuracy = _clamp(100.0 * best_wer / wer) if best_wer and isinstance(wer, (int, float)) and wer > 0 else None
+        out.append({**model, "bars": {"speed": speed, "accuracy": accuracy}})
+
+    presets = [m["id"] for m in out if m.get("preset") and m.get("handler")]
+    return {"models": out, "presets": presets}
+
+
+class STTModelRequest(BaseModel):
+    model: str
+
+
+@app.post("/api/stt-model")
+async def stt_model(req: STTModelRequest):
+    """Ask the s2s server to load a different STT preset.
+
+    Forwards only to SPEECH_TO_SPEECH_URL, never to a client-supplied target —
+    honouring one would make this an open proxy, the same reason /api/calls is
+    pinned. Without a pinned URL the demo can't reach the pipeline at all, so
+    the UI shows the preset cards read-only.
+    """
+    if not SPEECH_TO_SPEECH_URL:
+        raise HTTPException(status_code=404, detail="Not found.")
+
+    url = _s2s_http_url(SPEECH_TO_SPEECH_URL, "/v1/stt/model")
+    try:
+        # Generous: the pipeline is loading model weights, not answering a query.
+        async with httpx.AsyncClient(timeout=120.0) as http:
+            resp = await http.post(url, json={"model": req.model})
+    except httpx.RequestError as exc:
+        logger.warning("s2s STT model endpoint unreachable: %r", exc)
+        raise HTTPException(status_code=502, detail="Speech service unreachable.")
+
+    # Relay verbatim: the s2s server's 409 ("conversation in progress") and 502
+    # ("could not load") are exactly what the user needs to see.
+    return JSONResponse(_safe_json(resp), status_code=resp.status_code)
 
 
 @app.post("/api/search")

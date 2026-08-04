@@ -20,7 +20,7 @@ from openai.types.realtime.realtime_session_create_request import RealtimeSessio
 
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_mod
 import speech_to_speech.LLM.chat_completions_language_model as ccm
-from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+from speech_to_speech.api.openai_realtime.runtime_config import ModelSelection, RuntimeConfig
 from speech_to_speech.LLM.base_openai_compatible_language_model import AssistantMessage, TextDelta
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.LLM.mistral_language_model import (
@@ -345,3 +345,121 @@ def test_stream_batch_sentences_defaults_to_one():
     handler = _make_handler()
 
     assert handler.stream_batch_sentences == 1
+
+
+# ── session model selection ──────────────────────────────────────────────────
+# The Settings window changes the model and the thinking level mid-conversation,
+# so the handler reads both per turn instead of latching them at connect.
+
+
+def _drive_with_selection(handler, **selection):
+    """Run one turn with a session that picked its own model / thinking level."""
+    chat = Chat(10)
+    chat.add_item(make_user_message("Hallo"))
+    rc = RuntimeConfig(
+        chat=chat,
+        session=RealtimeSessionCreateRequest(type="realtime", instructions="Be brief."),
+        models=ModelSelection(**selection),
+    )
+    req = GenerateResponseRequest(runtime_config=rc, response=None, language_code="en", turn_id="t", turn_revision=0)
+    return [out for out in handler.process(req)]
+
+
+def test_the_session_model_is_used_for_the_request():
+    handler = _make_handler(stream=False)
+    handler._reasoning_support = {"mistral-medium-latest": True}
+
+    _drive_with_selection(handler, llm_model="mistral-medium-latest")
+
+    assert handler.client.chat.completions.last_kwargs["model"] == "mistral-medium-latest"
+
+
+def test_the_session_thinking_level_is_sent_as_a_request_parameter():
+    handler = _make_handler(stream=False)
+    handler._reasoning_support = {"mistral-small-latest": True}
+
+    _drive_with_selection(handler, reasoning_effort="high")
+
+    assert handler.client.chat.completions.last_kwargs["reasoning_effort"] == "high"
+
+
+def test_thinking_off_omits_the_parameter_entirely():
+    """Models without an adjustable level reject the parameter, so don't send it."""
+    handler = _make_handler(stream=False)
+
+    _drive_with_selection(handler, reasoning_effort="none")
+
+    assert "reasoning_effort" not in handler.client.chat.completions.last_kwargs
+
+
+def test_asking_a_non_reasoning_model_to_think_is_an_error_not_a_silent_drop():
+    handler = _make_handler(stream=False)
+    handler._reasoning_support = {"codestral-latest": False}
+    handler.client.chat.completions.calls.clear()  # drop the warmup call
+
+    outputs = _drive_with_selection(handler, llm_model="codestral-latest", reasoning_effort="high")
+
+    end = next(o for o in outputs if isinstance(o, EndOfResponse))
+    assert end.error is not None
+    assert "codestral-latest" in end.error
+    assert "reasoning_effort" in end.error
+    # Nothing was sent upstream, and nothing was spoken.
+    assert handler.client.chat.completions.calls == []
+    assert not [o for o in outputs if isinstance(o, LLMResponseChunk)]
+
+
+def test_a_non_reasoning_model_is_fine_as_long_as_thinking_stays_off():
+    handler = _make_handler(stream=False)
+    handler._reasoning_support = {"codestral-latest": False}
+
+    outputs = _drive_with_selection(handler, llm_model="codestral-latest", reasoning_effort="none")
+
+    end = next(o for o in outputs if isinstance(o, EndOfResponse))
+    assert end.error is None
+    assert handler.client.chat.completions.last_kwargs["model"] == "codestral-latest"
+
+
+def test_an_unreachable_model_list_lets_the_request_through_rather_than_guessing():
+    """The fake client has no models endpoint, so capabilities are unknown."""
+    handler = _make_handler(stream=False)
+
+    outputs = _drive_with_selection(handler, reasoning_effort="high")
+
+    end = next(o for o in outputs if isinstance(o, EndOfResponse))
+    assert end.error is None
+    assert handler.client.chat.completions.last_kwargs["reasoning_effort"] == "high"
+
+
+def test_an_unset_selection_keeps_the_models_configured_at_startup():
+    handler = _make_handler(stream=False, model_name="mistral-large-latest")
+
+    _drive_with_selection(handler)
+
+    assert handler.client.chat.completions.last_kwargs["model"] == "mistral-large-latest"
+
+
+def test_the_next_session_starts_from_the_configured_model_again():
+    handler = _make_handler(stream=False, model_name="mistral-small-latest")
+    handler._reasoning_support = {"mistral-large-latest": True, "mistral-small-latest": True}
+    _drive_with_selection(handler, llm_model="mistral-large-latest", reasoning_effort="high")
+
+    handler.on_session_end()
+
+    assert handler.model_name == "mistral-small-latest"
+    assert handler.reasoning_effort == "none"
+
+
+def test_reasoning_capability_is_read_from_the_live_model_list():
+    handler = _make_handler()
+    handler.client.models = SimpleNamespace(
+        list=lambda: [
+            SimpleNamespace(model_dump=lambda: {"id": "magistral-medium-2601", "capabilities": {"reasoning": True}}),
+            SimpleNamespace(model_dump=lambda: {"id": "codestral-2601", "capabilities": {"reasoning": False}}),
+        ]
+    )
+
+    assert handler._model_supports_reasoning("magistral-medium-2601") is True
+    assert handler._model_supports_reasoning("codestral-2601") is False
+    # `-latest` aliases are often absent from the listing; the shipped list
+    # covers them so a valid pick isn't reported as incapable.
+    assert handler._model_supports_reasoning("mistral-medium-latest") is True

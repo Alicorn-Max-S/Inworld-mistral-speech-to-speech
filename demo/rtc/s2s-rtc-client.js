@@ -55,6 +55,9 @@
  *   declared in the initial `session.update`.
  * @property {string} [audioOutputId] MediaDeviceInfo.deviceId for speakers
  *   (AudioContext.setSinkId when supported).
+ * @property {Record<string, any>} [modelSelection] Vendor-namespaced model picks
+ *   (`llm_model`, `reasoning_effort`, `tts_model`) sent in the `s2s` block of
+ *   `session.update`. Absent -> the server's configured models.
  */
 
 import { extractResponseTranscript } from "../ws/codec.js";
@@ -679,16 +682,25 @@ export class S2sRtcRealtimeClient extends EventTarget {
       session.tools = this._tools;
       session.tool_choice = "auto";
     }
+    // Vendor-namespaced model picks (Mistral model + thinking level, Inworld
+    // model). Namespaced because none of these are Realtime protocol fields; a
+    // server that doesn't know them ignores the block and uses its own models.
+    if (this.options.modelSelection) session.s2s = this.options.modelSelection;
     this._send({ type: "session.update", session });
   }
 
-  /** Update voice/instructions on a live session without tearing down.
-   *  @param {{ voice?: string; instructions?: string }} patch */
+  /** Update voice/instructions/model picks on a live session without tearing down.
+   *  @param {{ voice?: string; instructions?: string; s2s?: Record<string, any> }} patch */
   updateSession(patch) {
     /** @type {Record<string, any>} */
     const session = { type: "realtime" };
     if (patch.instructions) session.instructions = patch.instructions;
     if (patch.voice) session.audio = { output: { voice: patch.voice } };
+    if (patch.s2s) {
+      session.s2s = patch.s2s;
+      // Remember it, so a later reconnect opens with the same picks.
+      this.options.modelSelection = patch.s2s;
+    }
     if (Object.keys(session).length > 1) {
       this._send({ type: "session.update", session });
     }

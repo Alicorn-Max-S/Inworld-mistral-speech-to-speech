@@ -506,6 +506,19 @@ class InworldTTSHandler(BaseHandler[TTSIn, TTSOut]):
 
     # ── session overrides ─────────────────────────────────────────────────────
 
+    def _apply_session_overrides(
+        self,
+        runtime_config: RuntimeConfig | None = None,
+        response: RealtimeResponseCreateParams | None = None,
+    ) -> None:
+        """Adopt the voice and model the client selected for this session.
+
+        Read per utterance rather than latched at connect, so changing either in
+        the Settings window takes effect on the next response with no reconnect.
+        """
+        self._apply_session_voice_override(runtime_config, response)
+        self._apply_session_model_override(runtime_config)
+
     def _apply_session_voice_override(
         self,
         runtime_config: RuntimeConfig | None = None,
@@ -520,6 +533,10 @@ class InworldTTSHandler(BaseHandler[TTSIn, TTSOut]):
             output = audio.output if audio is not None else None
             voice = output.voice if output is not None else None
             session_voice = str(voice) if voice else None
+        # Fall back to the vendor-namespaced block for clients that configure
+        # everything there instead of through the standard voice field.
+        if not session_voice and runtime_config is not None and runtime_config.models.tts_voice:
+            session_voice = runtime_config.models.tts_voice
         if not session_voice:
             return
 
@@ -532,6 +549,24 @@ class InworldTTSHandler(BaseHandler[TTSIn, TTSOut]):
             )
             return
         self.voice_id = resolved
+
+    def _apply_session_model_override(self, runtime_config: RuntimeConfig | None = None) -> None:
+        """Adopt the Inworld model the client picked, if it is one we know."""
+        if runtime_config is None:
+            return
+        requested = runtime_config.models.tts_model
+        if not requested or requested == self.model_id:
+            return
+
+        if requested not in INWORLD_MODELS:
+            logger.warning(
+                "Ignoring Inworld session model override %r: not a known Inworld model. Supported models: %s",
+                requested,
+                ", ".join(INWORLD_MODELS),
+            )
+            return
+        logger.info("Inworld TTS model for this session: %s", requested)
+        self.model_id = requested
 
     # ── synthesis ─────────────────────────────────────────────────────────────
 
@@ -723,7 +758,7 @@ class InworldTTSHandler(BaseHandler[TTSIn, TTSOut]):
         coalesced_text, language_code, _saw_end_of_response = self._coalesce_pending_tts_input(tts_input)
         text = coalesced_text or "Hello."
 
-        self._apply_session_voice_override(tts_input.runtime_config, tts_input.response)
+        self._apply_session_overrides(tts_input.runtime_config, tts_input.response)
 
         console.print(f"[green]ASSISTANT: {text}")
 

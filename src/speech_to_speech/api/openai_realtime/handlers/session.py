@@ -11,8 +11,14 @@ from openai.types.realtime import (
 from openai.types.realtime.realtime_transcription_session_create_request import (
     RealtimeTranscriptionSessionCreateRequest,
 )
+from pydantic import ValidationError
 
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
+from speech_to_speech.api.openai_realtime.runtime_config import (
+    S2S_SESSION_NAMESPACE,
+    ModelSelection,
+    RuntimeConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +49,52 @@ class SessionHandler(RealtimeBaseHandler):
             logger.info(f"Session model set to: {model}")
 
         cfg = self._state(conn_id).runtime_config
+        error = self._apply_model_selection(cfg, s)
+        if error is not None:
+            return error
+
         current = cfg.session
         if current is None:
             cfg.session = s
         else:
             cfg.apply_session_update(s)
         logger.info("Session configuration updated")
+        return None
+
+    def _apply_model_selection(
+        self,
+        cfg: RuntimeConfig,
+        session: object,
+    ) -> Optional[RealtimeErrorEvent]:
+        """Merge the vendor-namespaced ``s2s`` model picks, if the client sent any.
+
+        The block is taken off the session before the rest is merged: it is our
+        own extension, not part of the Realtime session state, and echoing it
+        back in ``session.created`` would suggest otherwise.
+        """
+        extra = getattr(session, "model_extra", None) or {}
+        if S2S_SESSION_NAMESPACE not in extra:
+            return None
+
+        payload = extra.pop(S2S_SESSION_NAMESPACE)
+        # Keep `model_fields_set` consistent with the dict we just popped from,
+        # so the merge below doesn't try to copy a field that no longer exists.
+        getattr(session, "__pydantic_fields_set__", set()).discard(S2S_SESSION_NAMESPACE)
+
+        try:
+            selection = ModelSelection.model_validate(payload)
+        except ValidationError as exc:
+            logger.info("Rejected %s model selection: %s", S2S_SESSION_NAMESPACE, exc)
+            return self.make_error(
+                message=f"Invalid '{S2S_SESSION_NAMESPACE}' model selection: {exc.errors()[0].get('msg', exc)}",
+                _type="invalid_model_selection",
+            )
+
+        cfg.apply_model_selection(selection)
+        logger.info(
+            "Model selection updated: %s",
+            selection.model_dump(exclude_none=True, exclude_unset=True),
+        )
         return None
 
     def build_session_created(self, conn_id: str) -> SessionCreatedEvent:

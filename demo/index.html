@@ -256,21 +256,44 @@
               </small>
             </label>
 
+            <!-- Model pickers. The four below are pure configuration, so they
+                 apply to the next reply over session.update, mid-conversation.
+                 Options are filled by ui/models.js — the Mistral list is fetched
+                 live so it can't rot, the Inworld lists are fixed. -->
             <div class="field-row">
               <label class="field">
-                <span>Voice</span>
-                <select id="voice">
-                  <option value="Aiden" selected>Aiden</option>
-                  <option value="Ryan">Ryan</option>
-                  <option value="Dylan">Dylan</option>
-                  <option value="Eric">Eric</option>
-                  <option value="Ono_Anna">Ono_Anna</option>
-                  <option value="Serena">Serena</option>
-                  <option value="Sohee">Sohee</option>
-                  <option value="Uncle_Fu">Uncle_Fu</option>
-                  <option value="Vivian">Vivian</option>
-                </select>
+                <span>Language model</span>
+                <select id="llm-model"></select>
+                <small id="llm-model-hint">Applies to the next reply — no need to reconnect.</small>
               </label>
+              <label class="field">
+                <span>Thinking</span>
+                <select id="reasoning-effort"></select>
+                <small id="reasoning-hint">
+                  How long the model may think before answering. Off is fastest and the right default for voice.
+                </small>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Speech model</span>
+                <select id="tts-model"></select>
+              </label>
+              <label class="field">
+                <span>Voice</span>
+                <select id="voice"></select>
+              </label>
+            </div>
+
+            <!-- Transcription runs locally, so switching preset loads different
+                 weights: not a live change, and disabled during a call. The bars
+                 are proportional to measured numbers served by /api/stt-models;
+                 an unmeasured model says so instead of drawing a bar. -->
+            <div class="field">
+              <span class="field-head">Transcription</span>
+              <div id="stt-presets" class="stt-presets"></div>
+              <small id="stt-hint"></small>
             </div>
 
             <label class="field">

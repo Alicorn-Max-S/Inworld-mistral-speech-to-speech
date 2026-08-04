@@ -21,6 +21,7 @@ import pytest
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
 import speech_to_speech.TTS.inworld_tts_handler as mod
+from speech_to_speech.api.openai_realtime.runtime_config import ModelSelection, RuntimeConfig
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
 from speech_to_speech.TTS.inworld_tts_handler import (
@@ -495,3 +496,57 @@ def test_bcp47_mapping():
     assert InworldTTSHandler._to_bcp47("pt-PT") == "pt-PT"  # already regional
     assert InworldTTSHandler._to_bcp47("auto") is None
     assert InworldTTSHandler._to_bcp47(None) is None
+
+
+# ── session model selection ──────────────────────────────────────────────────
+# The Settings window changes the Inworld model mid-conversation, so it is read
+# per utterance from the session's `s2s` block rather than latched at connect.
+
+
+def _runtime_config(**selection):
+    return RuntimeConfig(models=ModelSelection(**selection))
+
+
+def test_the_session_model_is_adopted_for_the_next_utterance(monkeypatch):
+    handler, _http, _ws = _make_handler(monkeypatch, model_id="inworld-tts-1.5-mini")
+
+    handler._apply_session_overrides(_runtime_config(tts_model="inworld-tts-1.5-max"))
+
+    assert handler.model_id == "inworld-tts-1.5-max"
+    assert handler._build_request("hi", None)["modelId"] == "inworld-tts-1.5-max"
+
+
+def test_an_unknown_session_model_is_ignored_rather_than_sent(monkeypatch):
+    handler, _http, _ws = _make_handler(monkeypatch, model_id="inworld-tts-1.5-mini")
+
+    handler._apply_session_overrides(_runtime_config(tts_model="some-other-vendor-tts"))
+
+    assert handler.model_id == "inworld-tts-1.5-mini"
+
+
+def test_the_voice_can_also_arrive_in_the_vendor_block(monkeypatch):
+    """Clients that configure everything in one block shouldn't have to split it."""
+    handler, _http, _ws = _make_handler(monkeypatch, voice_id="Ashley")
+
+    handler._apply_session_overrides(_runtime_config(tts_voice="priya"))
+
+    assert handler.voice_id == "Priya"
+
+
+def test_the_standard_voice_field_wins_over_the_vendor_block(monkeypatch):
+    handler, _http, _ws = _make_handler(monkeypatch, voice_id="Ashley")
+    config = _runtime_config(tts_voice="Priya")
+    config.session.audio.output.voice = "Mark"
+
+    handler._apply_session_overrides(config)
+
+    assert handler.voice_id == "Mark"
+
+
+def test_on_session_end_restores_the_configured_model(monkeypatch):
+    handler, _http, _ws = _make_handler(monkeypatch, model_id="inworld-tts-1.5-mini")
+    handler._apply_session_overrides(_runtime_config(tts_model="inworld-tts-2"))
+
+    handler.on_session_end()
+
+    assert handler.model_id == "inworld-tts-1.5-mini"

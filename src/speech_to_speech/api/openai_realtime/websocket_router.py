@@ -9,6 +9,7 @@ from typing import Any, Callable, TypeVar
 
 import numpy as np
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from openai.types.realtime import (
     ConversationItemCreateEvent,
     InputAudioBufferAppendEvent,
@@ -42,6 +43,8 @@ from speech_to_speech.pipeline.events import (
 )
 from speech_to_speech.pipeline.log_context import pipeline_log_ctx
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
+from speech_to_speech.STT.model_registry import STTModelRegistry
+from speech_to_speech.STT.switchable_stt_handler import SwitchableSTTHandler
 
 # aiortc (the 'webrtc' extra) is optional. Import it here, at module load,
 # rather than lazily in the calls endpoint: the av/cryptography C extensions
@@ -77,6 +80,15 @@ SESSION_END_DRAIN_TIMEOUT_S = 10.0
 # as "stuck".
 SESSION_END_QUARANTINE_TIMEOUT_S = 180.0
 QItem = TypeVar("QItem")
+
+
+def _switchable_stt_handlers(pool: list[PipelineUnit]) -> list[SwitchableSTTHandler]:
+    """Every pipeline's STT handler, when it is one of the swappable presets.
+
+    Empty when the server runs an STT outside the curated ladder — which is how
+    the endpoints know to report the model as fixed rather than offer a switch.
+    """
+    return [h for unit in pool for h in unit.handlers if isinstance(h, SwitchableSTTHandler)]
 
 
 def _keep_audio_sentinel(item: Any) -> bool:
@@ -566,6 +578,79 @@ def create_app(
             "in_use": sum(1 for u in pool if u.session is not None),
             "units": [_state(u) for u in pool],
         }
+
+    @app.get("/v1/stt/models")
+    async def stt_models_endpoint() -> dict[str, Any]:
+        """The STT registry, plus which model is loaded and whether it can change.
+
+        The bars the demo draws come straight from here: `wer`/`rtfx` are the
+        measured figures and `bars` their linear translation, so nothing about
+        model performance is decided in the browser.
+        """
+        registry = STTModelRegistry.load()
+        switchable = _switchable_stt_handlers(pool)
+        loaded = {handler.model_id for handler in switchable}
+        return {
+            **registry.to_payload(),
+            "current": next(iter(loaded)) if len(loaded) == 1 else None,
+            # False when this server was started on an STT outside the curated
+            # ladder — the UI then shows the cards read-only rather than
+            # offering a switch that would 409.
+            "switchable": bool(switchable),
+            "busy": any(unit.session is not None for unit in pool),
+        }
+
+    @app.post("/v1/stt/model")
+    async def stt_model_endpoint(request: Request) -> Response:
+        """Load a different STT preset.
+
+        Unlike the LLM/TTS pickers this is not a live change: it loads different
+        weights into RAM, so it is refused (409) while any session is active
+        rather than being applied halfway through somebody's sentence. The swap
+        itself runs off the event loop — it takes seconds, and blocking here
+        would stall every other pipeline's send loop.
+        """
+        body = await request.json() if await request.body() else {}
+        model_id = str((body or {}).get("model") or "").strip()
+        if not model_id:
+            return JSONResponse({"error": "Missing 'model'."}, status_code=400)
+
+        registry = STTModelRegistry.load()
+        entry = registry.find(model_id)
+        if entry is None or not entry.selectable:
+            return JSONResponse(
+                {"error": f"Unknown STT model {model_id!r}. Available: {', '.join(registry.selectable_ids())}."},
+                status_code=400,
+            )
+
+        switchable = _switchable_stt_handlers(pool)
+        if not switchable:
+            return JSONResponse(
+                {"error": "This server was not started with a switchable STT preset."},
+                status_code=501,
+            )
+
+        if any(unit.session is not None for unit in pool):
+            return JSONResponse(
+                {"error": "A conversation is in progress. Switching the STT model needs the pipeline idle."},
+                status_code=409,
+            )
+
+        def _swap_all() -> None:
+            for handler in switchable:
+                handler.swap(model_id)
+
+        try:
+            await asyncio.to_thread(_swap_all)
+        except Exception as exc:
+            logger.error("STT model swap to %s failed: %s", model_id, exc, exc_info=True)
+            # The wrapper keeps the previous model serving when a load fails, so
+            # report what is actually loaded rather than the model asked for.
+            loaded = switchable[0].model_id if switchable else None
+            return JSONResponse({"error": f"Could not load {model_id}: {exc}", "current": loaded}, status_code=502)
+
+        logger.info("STT model switched to %s across %d pipeline(s)", model_id, len(switchable))
+        return JSONResponse({"current": model_id})
 
     @app.post("/v1/realtime/calls")
     async def webrtc_calls_endpoint(request: Request) -> Response:

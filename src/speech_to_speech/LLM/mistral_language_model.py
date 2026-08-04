@@ -31,6 +31,8 @@ from speech_to_speech.LLM.base_openai_compatible_language_model import (
     TextDelta,
 )
 from speech_to_speech.LLM.chat_completions_language_model import ChatCompletionsApiModelHandler
+from speech_to_speech.pipeline.handler_types import LLMIn, LLMOut
+from speech_to_speech.pipeline.messages import EndOfResponse
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +43,25 @@ REASONING_EFFORT_LEVELS = ("none", "low", "medium", "high")
 
 # Offline fallback for the model picker. The live list comes from
 # ``GET /v1/models``; this is only what to show when that call cannot be made.
+# `demo/server.py` keeps a copy (it runs in its own container and cannot import
+# this package); tests/test_demo_server.py asserts the two stay in step.
 MISTRAL_FALLBACK_MODELS: tuple[str, ...] = (
     "mistral-small-latest",
     "mistral-medium-latest",
     "mistral-large-latest",
     "magistral-medium-latest",
     "codestral-latest",
+)
+
+# Which of the fallback models take an adjustable `reasoning_effort`. Only
+# consulted when the live model list is unreachable — otherwise the capability
+# comes from the API, which is the thing that actually decides.
+MISTRAL_FALLBACK_REASONING_MODELS: frozenset[str] = frozenset(
+    {
+        "mistral-small-latest",
+        "mistral-medium-latest",
+        "magistral-medium-latest",
+    }
 )
 
 _THINK_OPEN = "<think>"
@@ -171,6 +186,12 @@ class MistralApiModelHandler(ChatCompletionsApiModelHandler):
             stream_batch_sentences=stream_batch_sentences,
             **kwargs,
         )
+        # What to fall back to when a session's picks are cleared.
+        self._initial_model_name = self.model_name
+        self._initial_reasoning_effort = self.reasoning_effort
+        # id -> whether the model accepts an adjustable reasoning_effort, filled
+        # lazily from GET /v1/models the first time a session asks to think.
+        self._reasoning_support: Optional[dict[str, bool]] = None
         logger.info(
             "Mistral LLM ready: model=%s reasoning_effort=%s stream=%s",
             self.model_name,
@@ -218,6 +239,99 @@ class MistralApiModelHandler(ChatCompletionsApiModelHandler):
         sending unknown body keys risks a 422.
         """
         return None
+
+    # ── session model selection ───────────────────────────────────────────────
+
+    def process(self, request: LLMIn) -> Iterator[LLMOut]:
+        """Adopt the session's model picks, then generate as usual.
+
+        Read per turn rather than latched at connect, so changing the model or
+        the thinking level in the Settings window takes effect on the next
+        response without a reconnect.
+        """
+        error = self._apply_session_model_override(request.runtime_config)
+        if error is not None:
+            logger.warning("Rejecting Mistral request: %s", error)
+            yield EndOfResponse(turn_id=request.turn_id, turn_revision=request.turn_revision, error=error)
+            return
+        yield from super().process(request)
+
+    def _apply_session_model_override(self, runtime_config: Any) -> Optional[str]:
+        """Apply ``llm_model`` / ``reasoning_effort`` from the session.
+
+        Returns an error message when the combination cannot be served — never
+        a silently downgraded request. A model that has no adjustable reasoning
+        is only an error if the client actually asked it to think; "none" is
+        what every model does by default and is always accepted.
+        """
+        models = getattr(runtime_config, "models", None)
+        if models is None:
+            return None
+
+        requested_model = models.llm_model or self._initial_model_name
+        requested_effort = models.reasoning_effort or self._initial_reasoning_effort
+
+        if requested_effort not in REASONING_EFFORT_LEVELS:
+            return (
+                f"Unsupported reasoning_effort {requested_effort!r}. "
+                f"Supported values: {', '.join(REASONING_EFFORT_LEVELS)}."
+            )
+
+        if requested_effort != "none" and not self._model_supports_reasoning(requested_model):
+            return (
+                f"Model {requested_model!r} does not accept an adjustable reasoning_effort; "
+                f"got {requested_effort!r}. Pick a reasoning-capable model or set the thinking level to 'none'."
+            )
+
+        if requested_model != self.model_name:
+            logger.info("Mistral model for this session: %s", requested_model)
+        if requested_effort != self.reasoning_effort:
+            logger.info("Mistral reasoning_effort for this session: %s", requested_effort)
+        self.model_name = requested_model
+        self.reasoning_effort = requested_effort
+        return None
+
+    def _model_supports_reasoning(self, model_id: str) -> bool:
+        """Whether *model_id* accepts ``reasoning_effort``.
+
+        Answered from the live model list, which is the only authority on it.
+        When that list is unreachable the request is allowed through rather than
+        blocked on a guess: the API then rejects it with its own message, which
+        beats us inventing a capability matrix that goes stale.
+        """
+        support = self._reasoning_support
+        if support is None:
+            support = self._fetch_reasoning_support()
+            self._reasoning_support = support
+        if not support:
+            return True
+        return support.get(model_id, False)
+
+    def _fetch_reasoning_support(self) -> dict[str, bool]:
+        try:
+            listing = self.client.models.list()
+        except Exception as exc:
+            logger.warning("Could not fetch the Mistral model list (%s); skipping capability validation", exc)
+            return {}
+
+        support: dict[str, bool] = {}
+        for model in listing:
+            dump = model.model_dump() if hasattr(model, "model_dump") else dict(model)
+            model_id = dump.get("id")
+            if not model_id:
+                continue
+            capabilities = dump.get("capabilities") or {}
+            support[str(model_id)] = bool(
+                capabilities.get("reasoning") or capabilities.get("adjustable_reasoning_effort")
+            )
+        if not support:
+            return {}
+        # Aliases like "…-latest" may be absent from the listing while the
+        # concrete version they point at is present; fall back to the shipped
+        # list for those so a valid pick is not reported as incapable.
+        for alias in MISTRAL_FALLBACK_MODELS:
+            support.setdefault(alias, alias in MISTRAL_FALLBACK_REASONING_MODELS)
+        return support
 
     # ── base hooks ──────────────────────────────────────────────────────────--
 
@@ -309,4 +423,6 @@ class MistralApiModelHandler(ChatCompletionsApiModelHandler):
             yield TextDelta(text=tail)
 
     def on_session_end(self) -> None:
+        self.model_name = self._initial_model_name
+        self.reasoning_effort = self._initial_reasoning_effort
         logger.debug("Mistral language model session state reset")

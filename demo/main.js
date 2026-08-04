@@ -22,8 +22,10 @@ import { S2sRtcRealtimeClient } from "./rtc/s2s-rtc-client.js";
 import { $, truncateError, DEBUG } from "./ui/dom.js";
 import { ChatView } from "./ui/chat.js";
 import { Account } from "./ui/account.js";
+import { ModelSettings, DEFAULTS as MODEL_DEFAULTS } from "./ui/models.js";
 
-const DEFAULT_VOICE = "Aiden";
+// Inworld's default voice; the full list is populated by ui/models.js.
+const DEFAULT_VOICE = MODEL_DEFAULTS.voice;
 const DEFAULT_INSTRUCTIONS =
   "You are a friendly voice assistant. " +
   "Keep replies short, warm, and spoken. Avoid long monologues.";
@@ -385,6 +387,18 @@ const chat = new ChatView();
 // server meters conversation time; the client just heartbeats a live session
 // and tears down when the server reports the budget is spent.
 const account = new Account();
+
+// ── Model pickers ───────────────────────────────────────────────────────────
+// Owns the Mistral / Inworld / STT-preset controls in Settings. The first three
+// are live config pushed through session.update; the STT preset is a model load
+// the server performs between conversations.
+const models = new ModelSettings({
+  onLiveChange: () => {
+    if (!client || !LIVE_STATES.has(currentState)) return;
+    client.updateSession({ s2s: models.selection() });
+  },
+});
+
 let limiterOn = false;
 let heartbeatTimer = 0;
 let trackedSessionId = "";
@@ -408,6 +422,9 @@ function setState(next) {
   if (next !== "error") setCaption(view.caption);
 
   const live = LIVE_STATES.has(next);
+  // Loading a different STT model needs the pipeline idle, so the preset cards
+  // grey out for the duration of a call (and while connecting to one).
+  models.setConversationActive(live || next === "connecting" || next === "your-turn");
   orbWrap.classList.toggle("live", live);
   micBtn.setAttribute("aria-hidden", live ? "false" : "true");
   stopBtn.setAttribute("aria-hidden", live ? "false" : "true");
@@ -461,6 +478,7 @@ function setCaption(text, kind = "") {
 
 function openSettings() {
   syncConnectionUi();
+  models.syncUi();
   inputVoice.value = settings.voice;
   inputInstructions.value = settings.instructions;
   syncGateUi();
@@ -907,10 +925,13 @@ async function execWebSearch(query) {
 
 /** Learn server config (search key + connection target), then refresh the UI. */
 async function fetchConfig() {
+  /** @type {Record<string, any>} */
+  let config = {};
   try {
     const res = await fetch("api/config");
     if (res.ok) {
       const json = await res.json();
+      config = json;
       serverSearchKey = !!json.search;
       lbMode = !!json.lb;
       // Lock to LB mode only when the deploy reports a load balancer.
@@ -934,6 +955,10 @@ async function fetchConfig() {
   if (DEBUG) console.debug(`[ui] config: allowDirect=${allowDirect} lbMode=${lbMode}`);
   // Login chip + remaining-budget (no-op / hidden when the limiter is off).
   void account.refresh();
+  // Model catalogues: the Mistral list is fetched live, the STT registry brings
+  // the measured numbers the preset bars are drawn from. Both degrade to a
+  // built-in list rather than blocking the UI.
+  void models.load(config);
   syncToolsUi();
   syncConnectionUi();
 }
@@ -1101,13 +1126,20 @@ settingsForm.addEventListener("submit", (event) => {
 
   settings = readSettingsFromForm();
   saveSettings(settings);
+  const modelSelection = models.readFromForm();
 
-  // Voice + instructions can apply to a live session without reconnecting; a
-  // changed connection URL only takes effect on the next restart. Speaker
-  // output can switch live when the browser supports AudioContext.setSinkId;
-  // mic device changes need a Restart (new getUserMedia stream).
+  // Voice, instructions and the model picks can apply to a live session without
+  // reconnecting; a changed connection URL only takes effect on the next
+  // restart. Speaker output can switch live when the browser supports
+  // AudioContext.setSinkId; mic device changes need a Restart (new
+  // getUserMedia stream). The STT preset is not here on purpose — it loads
+  // weights, and models.js drives that through the server between calls.
   if (client && LIVE_STATES.has(currentState)) {
-    client.updateSession({ voice: settings.voice, instructions: effectiveInstructions() });
+    client.updateSession({
+      voice: settings.voice,
+      instructions: effectiveInstructions(),
+      s2s: modelSelection,
+    });
     if (typeof client.setAudioOutputDevice === "function") {
       void client.setAudioOutputDevice(settings.audioOutputId);
     }
@@ -1424,6 +1456,7 @@ async function doStart(audioContext = null) {
   const common = {
     voice: settings.voice,
     instructions: effectiveInstructions(),
+    modelSelection: models.selection(),
     startupGreeting,
     acquireMic: acquireMicStream,
     tools: activeToolDefs(),
